@@ -64,6 +64,7 @@ from agent_libos.llm.prompt import (
     split_cache_optimized_user_prompt,
 )
 from agent_libos.llm.records import observable_llm_call_fields
+from agent_libos.llm.replay_projection import TaskRunReplayProjection
 from agent_libos.llm.provider_continuation import (
     continuation_source_sha256,
     has_provider_continuation_result,
@@ -2123,6 +2124,13 @@ class LLMProcessExecutor:
         task_context = self._task_run_prompt_context(pid)
         requirement_binding = self._task_run_requirement_binding(pid, task_context)
         task_context = self._task_run_replay_input_context(pid, task_context)
+        replay = None
+        if task_context is not None:
+            replay = TaskRunReplayProjection()
+            task_context = {
+                **task_context,
+                "transcript_messages": replay.transcript(task_context["transcript_messages"]),
+            }
         if image.prompt_mode == PROMPT_MODE_IMAGE_ONLY:
             return self._assemble_image_only_llm_request(
                 pid=pid,
@@ -2200,7 +2208,10 @@ class LLMProcessExecutor:
             pid=pid,
             image=image,
             process=process,
-            context=context,
+            context=(
+                replay.materialization(context, prompt_layout=self._effective_prompt_layout(pid))
+                if replay is not None else context
+            ),
             events=event_projection.model_records,
             capabilities=capabilities,
             tools=tools,

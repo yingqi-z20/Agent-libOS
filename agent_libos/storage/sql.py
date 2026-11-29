@@ -10457,11 +10457,21 @@ class SQLRuntimeStore:
         )
         return self._row_to_task_run_payload(rows[0]) if rows else None
 
-    def list_task_run_payloads(self, run_id: str) -> list[TaskRunPayload]:
+    def list_task_run_payloads(
+        self, run_id: str, *, role: str | None = None, label: str | None = None,
+    ) -> list[TaskRunPayload]:
+        filters = ["run_id = ?"]
+        params = [run_id]
+        if role is not None:
+            filters.append("role = ?")
+            params.append(role)
+        if label is not None:
+            filters.append("label = ?")
+            params.append(label)
         rows = self._query(
-            "SELECT * FROM task_run_payloads WHERE run_id = ? "
+            "SELECT * FROM task_run_payloads WHERE " + " AND ".join(filters) + " "
             "ORDER BY created_at, payload_id",
-            (run_id,),
+            tuple(params),
         )
         return [self._row_to_task_run_payload(row) for row in rows]
 
