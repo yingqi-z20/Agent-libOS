@@ -15,6 +15,7 @@ but it does not grant permissions or approve execution.
 ## In this guide
 
 - [Built-in tools](#built-in-tools)
+- [Coding workspace](#coding-workspace)
 - [On-demand Tool Skills](#on-demand-tool-skills)
 - [Context compaction](#context-compaction)
 - [Workflow entry point](#workflow-entry-point)
@@ -122,6 +123,39 @@ regeneration, and extension instructions. Existing compatibility validators
 remain unchanged; declaring a canonical value does not introduce an alias or a
 new coercion. Prompt-cache v2 remains a Host opt-in with its own release gate.
 
+## Coding workspace
+
+`coding-agent:v0` can discover and activate `agent-libos-coding-workspace` in a
+CLI process or a terminal session. The tools operate on Git and ordinary
+directories through the Runtime filesystem provider. They run in Python and
+require neither ripgrep nor Deno.
+
+| Tool | Input and result |
+| --- | --- |
+| `glob_files` | Supply `pattern` such as `**/*.py` and an optional directory `path`. Project and subdirectory `.gitignore` rules apply. |
+| `grep_files` | Supply a literal `pattern`, or set `literal=false` for a timed regular expression. Narrow the scan with `path` and `include`. Matches carry a path, a one-based line number, and a bounded preview. |
+| `read_file_lines` | Supply `path`, `start_line`, and `count`. The result includes original line endings, per-line truncation markers, `next_line`, and the entire file's SHA-256. The Host's hard read limit applies. |
+| `edit_text_file` | Supply `path`, `expected_content_sha256`, a unique `old_text`, and its exact `new_text`. The conditional write returns a fresh digest and a bounded local diff. Re-read on a stale digest, ambiguous match, or concurrent save. |
+
+Returned file paths are relative to the process working directory and can be
+passed directly to a line read. Search returns `matches`, `cursor`,
+`incomplete`, and `reasons`. Continue with
+the same query and the returned cursor. Each page checks current permissions
+and has its own scan budget. Empty matches with `incomplete=false` establish
+that the search finished. Binary files, unreadable paths, and scan limits
+explain partial results. To create a file, use `write_text_file` with
+`expected_content_sha256="missing"`. Deletions retain their separate approval.
+
+The process reads the root `AGENTS.md` with reusable read authority and
+within its remaining read budget. A targeted read or edit also checks ancestor
+directories for guidance under the same limits. Each
+bounded excerpt records its source path and version and carries the file's
+data-flow labels. User requests take priority. Verification uses the specified
+command, the applicable repository guidance, or the nearest project test
+configuration. Commands go through `run_shell_command` and Host shell policy.
+The exit review includes actual command status and its timing relative to the
+last edit. [Full tool schemas](tool_contracts.md)
+
 ## On-Demand Tool Skills
 
 An image with `metadata.tool_projection: skills` starts with a small
@@ -165,10 +199,10 @@ filesystem, shell, Git, remote, checkpoint, human, and other effects still pass
 through normal authority and approval boundaries. Cross-process operations
 still require `process:<pid>` `admin`.
 
-The catalog gives each of the 101 built-in static tools one intent-focused owner
-across 26 Skills, with at most nine tools per Skill. The owner is available
+The catalog gives each of the 105 built-in static tools one intent-focused owner
+across 27 Skills, with at most nine tools per Skill. The owner is available
 through `SkillManager.builtin_skill_for_tool()`. These counts are pinned by the
-release install smoke (`len(catalog.list()) == 26`, `len(owned) == 101`) in
+release install smoke (`len(catalog.list()) == 27`, `len(owned) == 105`) in
 [`test.yml`](../.github/workflows/test.yml); the catalog source is
 [`builtin_catalog.py`](../agent_libos/skills/builtin_catalog.py). This keeps
 automatic routing deterministic and prevents overlapping Skills from making
@@ -183,6 +217,7 @@ unload provenance ambiguous:
 | `agent-libos-runtime-session` | Exit, compact context, read time, or sleep |
 | `agent-libos-workspace-navigation` | Inspect files/directories and manage cwd |
 | `agent-libos-workspace-editing` | Create, write, or delete workspace paths |
+| `agent-libos-coding-workspace` | Find source and tests, read numbered lines, and apply version-checked text edits |
 | `agent-libos-command-execution` | Run policy-governed argv-only commands |
 | `agent-libos-test-log-analysis` | Parse pytest output |
 | `agent-libos-tool-protocol-diagnostics` | Exercise the tool protocol with `echo` |

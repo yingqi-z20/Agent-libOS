@@ -32,9 +32,9 @@ def test_all_builtin_contracts_pass_without_rewriting_files() -> None:
     report = checker.audit_contracts()
 
     assert report.violations == []
-    assert report.tools == 101
-    assert report.schema_cases == 808
-    assert report.mcp_cases == 202
+    assert report.tools == 105
+    assert report.schema_cases == 840
+    assert report.mcp_cases == 210
     assert (report.contracted_tools, report.contracted_fields) == (12, 14)
     assert (report.canonical_cases, report.rejection_cases, report.result_cases) == (184, 212, 32)
     assert before == {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}

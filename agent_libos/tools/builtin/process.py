@@ -10,6 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agent_libos.config import DEFAULT_CONFIG
+from agent_libos.tools.coding_feedback import coding_verification
 from agent_libos.tools.contracts import OPTIONAL_RESULT_OBJECT
 from agent_libos.llm.prompt import recover_initial_goal_context
 from agent_libos.memory.data_labels import flow_context_parts, flow_context_value
@@ -902,6 +903,9 @@ def _build_cumulative_exit_review(runtime: Any, pid: str) -> dict[str, Any]:
         *acknowledged_message_ids,
     ]
     observed_tools = _successful_tool_calls_from_receipts(successful_tool_receipts)
+    verification = []
+    if process.image_id == runtime.config.runtime.coding_image_id:
+        verification = coding_verification(runtime, pid)
     model_requirements = _completion_review_model_requirements(
         task_run_contract=task_run_contract,
         task_run_requirements=task_run_requirements,
@@ -943,6 +947,7 @@ def _build_cumulative_exit_review(runtime: Any, pid: str) -> dict[str, Any]:
         ),
         "unread_human_message_ids": [message.message_id for message in unread],
         "observed_successful_tool_calls": observed_tools,
+        **({"command_verification": verification} if verification else {}),
         "explicit_unobserved_tool_hints": _explicit_unobserved_tool_hints(
             process,
             goal_payload,
@@ -1275,6 +1280,11 @@ def _model_completion_review_output(review: dict[str, Any]) -> dict[str, Any]:
             "Do not copy Host ids, hashes, timestamps, or protocol bookkeeping into evidence summaries or final output.",
         ],
     }
+    if review.get("command_verification"):
+        visible_review["command_verification"] = [
+            {key: value for key, value in receipt.items() if key != "receipt_id"}
+            for receipt in review["command_verification"]
+        ]
     validation_errors = review.get("validation_errors")
     if isinstance(validation_errors, list) and validation_errors:
         visible_review["validation_errors"] = [

@@ -1448,6 +1448,9 @@ class SyncAgentTool(BaseAgentTool[InputT], ABC):
         # primitives.
         def run_with_flow() -> tuple[bool, Any, Any]:
             try:
+                guidance = getattr(runtime, "coding_guidance", None)
+                if guidance is not None and hasattr(args, "path"):
+                    guidance.before_tool(ctx.pid, self.name, args.path)
                 return True, self.run(args, ctx), manager.current_context()
             except BaseException as exc:
                 # Exceptions are part of the tool output surface too. Capture

@@ -6,8 +6,8 @@ The checker inventories the core module without opening a Runtime or dispatching
 It checks native input/output schemas, model-visible schemas, Chat/Responses strict conversion and non-strict fallback,
 MCP schema parity, canonical argument preservation/rejection, generated Skill guidance, and result replay.
 
-Coverage: 101 builtin tools; 12 tools / 14 fields have explicit semantic declarations.
-Matrix: 808 Chat/Responses cases (two layouts, two Host configurations); 202 MCP cases;
+Coverage: 105 builtin tools; 12 tools / 14 fields have explicit semantic declarations.
+Matrix: 840 Chat/Responses cases (two layouts, two Host configurations); 210 MCP cases;
 184 accepted argument cases, 212 rejected argument cases, and 32 result cases.
 The second Host configuration raises selected tool bounds and sets a 16 KiB Skill package / 8 KiB resource-read budget.
 All builtin tools receive schema checks. Unlisted fields and business effects still require their domain tests.

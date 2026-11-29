@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from agent_libos.images import build_default_images
 from agent_libos.modules.context import ModuleContext
+from agent_libos.tools.builtin.coding import EditTextFileTool, GlobFilesTool, GrepFilesTool, ReadFileLinesTool
 from agent_libos.tools.builtin import (
     ActivateSkillTool,
     AskHumanTool,
@@ -114,6 +115,10 @@ def register_module(ctx: ModuleContext) -> None:
         ReadProcessMessagesTool(),
         ReceiveProcessMessagesTool(),
         ReadTextFileTool(),
+        GlobFilesTool(),
+        GrepFilesTool(),
+        ReadFileLinesTool(),
+        EditTextFileTool(),
         RegisterJitTool(),
         SignalChildProcessTool(),
         SetWorkingDirectoryTool(),

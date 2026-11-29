@@ -747,6 +747,11 @@ class ToolDefaults:
     human_response_payload_max_bytes: int = 131_072
     human_response_max_depth: int = 32
     human_response_max_nodes: int = 4_096
+    coding_search_page_size: int = 50
+    coding_search_scan_bytes: int = 8 * 1_048_576
+    coding_search_timeout_s: float = 10.0
+    coding_line_preview_chars: int = 2_000
+    coding_read_lines: int = 100
 
     @property
     def sleep_tool_timeout_s(self) -> float:
@@ -1267,6 +1272,13 @@ class AgentLibOSConfig:
 
     def __post_init__(self) -> None:
         _validate_config(self)
+        _validate_coding_limits(self.tools)
+
+
+def _validate_coding_limits(tools: ToolDefaults) -> None:
+    for name in ("coding_search_page_size", "coding_search_scan_bytes", "coding_search_timeout_s",
+                 "coding_line_preview_chars", "coding_read_lines"):
+        _positive(f"tools.{name}", getattr(tools, name))
 
 
 def _validate_git_config(git: GitDefaults) -> None:

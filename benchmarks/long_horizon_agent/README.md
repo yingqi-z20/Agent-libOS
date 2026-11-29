@@ -262,3 +262,28 @@ the reason it retried the same rejected `git_diff` until the quantum budget
 would have run out. `action_batches.stop_reasons`, `tool_calls_by_category`,
 and the per-call table from `experiments/inspect_long_horizon_run.py --calls`
 expose such loops without copying any prompt text.
+
+## Everyday coding acceptance
+
+The deterministic test and opt-in paid trial share a dirty Git fixture with
+the buggy parser past 64 KiB. The Host runs independent checks on behavior,
+the new regression against the original implementation, pre-existing bytes,
+changed paths, and the last verification receipt.
+
+```sh
+uv run pytest tests/providers/test_coding_workspace_flow.py
+uv run --env-file .env python -m experiments.run_coding_workspace_evaluation \
+  --confirm-real-llm --output .benchmark_runs/coding-workspace/report.json
+```
+
+The paid command uses the configured Host profile. A trial allows up to 32
+model calls, 500,000 input and output tokens combined, and 20 minutes. Its
+JSON report includes the completed checks, process status, calls, tokens and
+elapsed seconds. Exit status 1 means the trial did not satisfy every check.
+
+Add `--interactive` to exercise two turns through the same Textual input box.
+The report records each delivered reply, approval decision, test exit code,
+patch digest and mailbox wait. The Host checks that the second regression fails
+against the original parser and that each turn has a successful test after its
+last edit. A retryable provider interruption ends the trial with its error
+category and wait kind recorded.

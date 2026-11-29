@@ -592,6 +592,19 @@ def _sqlite_catalog_difference(
     return "catalog differs"
 
 
+def open_terminal_session_index(path: Path | None, schema: str) -> sqlite3.Connection:
+    """Open the TUI's checked private sidecar. The Runtime store has its own independent writer lease."""
+    conn = sqlite3.connect(str(path or ":memory:"), check_same_thread=False)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA secure_delete = ON")
+        conn.executescript(schema)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 class _SQLiteRuntimeLease:
     def __init__(
         self,

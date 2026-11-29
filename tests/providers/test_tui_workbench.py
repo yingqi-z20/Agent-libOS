@@ -1,0 +1,227 @@
+"""Run the workbench with a real store and Git worktree and a scripted LLM."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from agent_libos import Runtime
+from agent_libos.config import DEFAULT_CONFIG
+from agent_libos.llm.client import LLMCompletion
+from agent_libos.skills.builtin_catalog import get_builtin_skill_catalog
+from agent_libos.substrate import LocalResourceProviderSubstrate
+
+if TYPE_CHECKING:
+    from agent_libos.api.tui.controller import Workbench
+
+
+def _review_in(value: Any) -> dict[str, Any] | None:
+    """Read the completion contract from exactly the prompt delivered to the client."""
+    if isinstance(value, str):
+        marker = '"completion_review":'
+        if marker in value:
+            _, _, raw = value.rpartition(marker)
+            try:
+                review, _ = json.JSONDecoder().raw_decode(raw.lstrip())
+            except ValueError:
+                return None
+            return _review_in(review)
+        return None
+    if isinstance(value, dict):
+        if isinstance(value.get("review_token"), str) and "requirements" in value:
+            return value
+        value = list(value.values())
+    if isinstance(value, list):
+        for child in reversed(value):
+            found = _review_in(child)
+            if found is not None:
+                return found
+    return None
+
+
+class _EditModel:
+    def __init__(self, content: str, reply: str) -> None:
+        self.content = content
+        self.reply = reply
+        self.prompts: list[str] = []
+        self.actions: list[str] = []
+        self.steps = iter(("read_process_messages", "write_text_file", "human_output", "process_exit", "confirm"))
+        self.next_step = next(self.steps)
+
+    def complete_action(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> LLMCompletion:
+        self.prompts.append(json.dumps(messages, ensure_ascii=False))
+        step = self.next_step
+        name = "process_exit" if step == "confirm" else step
+        visible = {tool["function"]["name"] for tool in tools}
+        args: dict[str, Any] = {}
+        if name not in visible:
+            catalog = get_builtin_skill_catalog()
+            skill = catalog.get(catalog.skill_for_tool(name))
+            assert skill is not None
+            name = "activate_skill"
+            args = {"skill_id": skill.name, "expected_package_sha256": skill.package_sha256}
+        else:
+            if step == "write_text_file":
+                args = {"path": "result.txt", "content": self.content}
+            elif step == "human_output":
+                args = {"message": self.reply}
+            elif step == "confirm":
+                review = _review_in(messages)
+                assert review is not None, "model did not receive completion review"
+                args = {
+                    "review_token": review["review_token"],
+                    "completion_evidence": {
+                        "acceptance_checks": [
+                            {"status": "completed", "evidence_tool_calls": ["write_text_file"],
+                             "evidence_summary": "Wrote the requested result."}
+                            for _ in review["requirements"]
+                        ],
+                        "final_verification": ["write_text_file"],
+                    },
+                }
+            self.next_step = next(self.steps, "done")
+        self.actions.append(name)
+        assert len(self.actions) < 16, self.actions
+        return LLMCompletion(content="", tool_calls=[{
+            "id": f"edit-{len(self.actions)}", "name": name, "arguments": json.dumps(args),
+        }])
+
+
+@contextmanager
+def _workbench(project: Path, state: Path) -> Iterator[tuple[Workbench, Runtime]]:
+    from agent_libos.api.tui.controller import Workbench
+    from agent_libos.api.tui.history import History
+
+    config = replace(DEFAULT_CONFIG, llm=replace(DEFAULT_CONFIG.llm, prompt_layout="cache_optimized_v2"))
+    db = state / "runtime.sqlite"
+    history = History(project, db, state_dir=state / "tui", config=config)
+    substrate = LocalResourceProviderSubstrate(project)
+    substrate.human.output_sink = lambda _message: None
+    runtime = Runtime.open(db, substrate=substrate, config=config)
+    try:
+        controller = Workbench(runtime, history)
+        try:
+            yield controller, runtime
+        finally:
+            controller.close()
+    finally:
+        runtime.close()
+        history.close()
+
+
+def _until(workbench: Workbench, condition: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
+    deadline = time.monotonic() + (90 if os.name == "nt" else 40)
+    while True:
+        state = workbench.snapshot()
+        if condition(state):
+            return state
+        if time.monotonic() > deadline:
+            pytest.fail(f"timed out waiting for workbench: {state!r}")
+        time.sleep(0.05)
+
+
+def _turn(
+    workbench: Workbench, runtime: Runtime, prompt: str, *, content: str, reply: str
+) -> tuple[str, _EditModel]:
+    model = _EditModel(content, reply)
+    runtime.llm.client = model
+    request_id = f"write-{content.strip()}"
+    turn_id = workbench.submit(prompt, request_id=request_id)
+    state = _until(workbench, lambda snap: not snap["busy"])
+    assert reply in [item["text"] for item in state["items"]], (state, model.actions)
+    assert model.next_step == "done", model.actions
+    assert workbench.submit(prompt, request_id=request_id) == turn_id
+    assert not workbench.snapshot()["busy"]
+    return turn_id, model
+
+
+@pytest.mark.timeout(300 if os.name == "nt" else 120)
+@pytest.mark.skipif(shutil.which("git") is None, reason="requires a host Git executable")
+def test_file_attachment_changes_and_prior_reply_survive_reopening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    project = tmp_path / "project"
+    project.mkdir()
+    state = tmp_path / "host"
+    state.mkdir(mode=0o700)
+    subprocess.run(["git", "init", "--quiet"], cwd=project, check=True)
+    (project / "recipe.txt").write_text("preamble\nTANGERINE-SOURCE\n", encoding="utf-8")
+    (project / "existing.txt").write_text("baseline\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=project, check=True)
+    subprocess.run(["git", "-c", "commit.gpgsign=false", "-c", "user.name=Fixture",
+                    "-c", "user.email=fixture@example.invalid", "commit", "-qm", "baseline"],
+                   cwd=project, check=True)
+    (project / "existing.txt").write_text("preexisting-dirty-line\n", encoding="utf-8")
+
+    with _workbench(project, state) as (bench, runtime):
+        bench.set_trust(True)
+        session_id = bench.snapshot()["session_id"]
+        assert "recipe.txt" in bench.files("recipe")
+        first, model = _turn(bench, runtime, "Use @recipe.txt#2-2 to write result.txt.",
+                             content="first draft\n", reply="The release name is kumquat.")
+        assert any("TANGERINE-SOURCE" in prompt for prompt in model.prompts)
+        historical = bench.diff("turn", first)
+        assert "+first draft" in historical
+        assert "preexisting-dirty-line" not in historical
+        assert "preexisting-dirty-line" in bench.diff("workspace")
+    with _workbench(project, state) as (bench, runtime):
+        bench.select_session(session_id)
+        assert bench.diff("turn", first) == historical
+        _, model = _turn(bench, runtime, "Use the release name in the previous reply.",
+                         content="kumquat\n", reply="Release name applied.")
+        assert any("The release name is kumquat." in prompt for prompt in model.prompts)
+        assert any("TANGERINE-SOURCE" in prompt for prompt in model.prompts)
+        assert (project / "result.txt").read_text(encoding="utf-8") == "kumquat\n"
+
+        (project / "recipe.txt").write_text("preamble\nREPLACED-SOURCE\n", encoding="utf-8")
+        _, third = _turn(bench, runtime, "Add the third revision.", content="revision three\n",
+                         reply="Third revision saved.")
+        assert all("REPLACED-SOURCE" not in prompt for prompt in third.prompts)
+        assert any("referenced version unavailable" in prompt for prompt in third.prompts)
+        assert bench.diff("turn", first) == historical
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses the POSIX printf executable")
+def test_direct_command_can_be_reviewed_once_and_replayed_after_restart(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    command = "!printf command-result-%s approved"
+    with _workbench(project, state) as (bench, runtime):
+        bench.set_trust(True)
+        session_id = bench.snapshot()["session_id"]
+        bench.submit(command, request_id="user-command-1")
+        pending = bench.snapshot()
+        assert not pending["turns"]
+        assert len(pending["requests"]) == 1
+        assert all("command-result-approved" not in item["text"] for item in pending["items"])
+        request = pending["requests"][0]
+        assert "printf" in request["prompt"] + request["detail"]
+        bench.respond(request["id"], "approve")
+        done = bench.snapshot()
+        assert any("command-result-approved" in i["text"] for i in done["items"])
+        assert not done["requests"]
+        assert not runtime.store.list_llm_calls()
+    with _workbench(project, state) as (bench, runtime):
+        bench.select_session(session_id)
+        bench.submit(command, request_id="user-command-1")
+        done = bench.snapshot()
+        assert not done["requests"]
+        assert sum("command-result-approved" in i["text"] for i in done["items"]) == 1
+        assert len(bench.history.commands(session_id)) == 1
+        assert not runtime.store.list_llm_calls()

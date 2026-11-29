@@ -4,6 +4,7 @@ import json
 import threading
 from typing import Any
 
+from agent_libos.llm.interactive import conversation_for
 from pydantic import BaseModel, Field
 
 from agent_libos.config import DEFAULT_CONFIG
@@ -70,11 +71,13 @@ class HumanOutputTool(SyncAgentTool[HumanOutputArgs]):
         runtime = ctx.runtime
         if runtime is None:
             raise ToolExecutionError("Runtime is unavailable.", code=ToolErrorCode.EXECUTION_ERROR)
+        active = conversation_for(ctx.pid)
         result = runtime.human.output(
             pid=ctx.pid,
             message=args.message,
-            human=runtime.config.runtime.default_human,
-            channel=args.channel,
+            human=active.human if active else runtime.config.runtime.default_human,
+            channel=(runtime.config.runtime.terminal_channel if active and "channel" not in args.model_fields_set
+                     else args.channel),
         )
         return HumanOutputResult(**result)
 

@@ -76,6 +76,7 @@ from agent_libos.models.external_effect import (
 from agent_libos.models.human import HumanRequest, HumanRequestStatus
 from agent_libos.models.git import (
     GitCommit,
+    GitCommitFile,
     GitDiffResult,
     GitErrorCode,
     GitOperationResult,
@@ -406,6 +407,7 @@ __all__ = [
     "FileLabelBinding",
     "ForkMode",
     "GitCommit",
+    "GitCommitFile",
     "GitDiffResult",
     "GitErrorCode",
     "GitOperationResult",

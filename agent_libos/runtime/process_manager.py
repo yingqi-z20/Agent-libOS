@@ -1388,6 +1388,7 @@ class ProcessManager:
         payload: dict[str, Any] | None = None,
         *,
         _require_host_resume: bool = False,
+        _expected_state_generation: int | None = None,
     ) -> None:
         proc = self._get(target)
         sig = ProcessSignal(signal)
@@ -1442,6 +1443,7 @@ class ProcessManager:
                     payload=selected_payload,
                     allow_host_resume=True,
                     require_host_resume=_require_host_resume,
+                    expected_state_generation=_expected_state_generation,
                 )
             self._record_signal_transition(
                 updated,
@@ -1581,6 +1583,7 @@ class ProcessManager:
         *,
         allow_host_resume: bool,
         require_host_resume: bool = False,
+        expected_state_generation: int | None = None,
     ) -> AgentProcess:
         # Persist the process state, reservation release, parent wakeup, event,
         # and audit as one lifecycle transition.  Object/Host cleanup and
@@ -1588,6 +1591,8 @@ class ProcessManager:
         # cannot be rolled back with the SQL transaction.
         with self.store.transaction():
             proc = self._get(proc.pid)
+            if expected_state_generation is not None and proc.state_generation != expected_state_generation:
+                raise ProcessError("Process state changed before the signal was applied")
             self._require_signal_applicable(proc, sig)
             host_resume_required = isinstance(proc.wait_state, HostResumeProcessWait)
             if sig == ProcessSignal.RESUME and host_resume_required and not allow_host_resume:
@@ -2013,16 +2018,19 @@ class ProcessManager:
     def pause(self, pid: str, reason: str) -> None:
         self.signal(pid, ProcessSignal.PAUSE, {"reason": reason})
 
-    def pause_for_host_resume(self, pid: str, reason: str) -> None:
+    def pause_for_host_resume(self, pid: str, reason: str, *, correlation_id: str | None = None) -> None:
+        payload = {"reason": reason}
+        if correlation_id is not None:
+            payload["correlation_id"] = correlation_id
         self.signal(
             pid,
             ProcessSignal.PAUSE,
-            {"reason": reason},
+            payload,
             _require_host_resume=True,
         )
 
-    def resume(self, pid: str) -> None:
-        self.signal(pid, ProcessSignal.RESUME, {})
+    def resume(self, pid: str, *, expected_state_generation: int | None = None) -> None:
+        self.signal(pid, ProcessSignal.RESUME, {}, _expected_state_generation=expected_state_generation)
 
     def cancel(self, pid: str, reason: str) -> None:
         self.signal(pid, ProcessSignal.CANCEL, {"reason": reason})

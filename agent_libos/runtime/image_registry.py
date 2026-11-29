@@ -485,6 +485,9 @@ class ImageRegistryPrimitive:
 
         if not actor.startswith("module:"):
             raise ValidationError("module image registration requires a module actor")
+        candidate = self._coerce_image(image)
+        if actor == "module:agent-libos-core:v0" and candidate.image_id == self.config.runtime.coding_image_id:
+            return self._register_core_coding_image(candidate, actor)
         return self._register(
             image,
             actor=actor,
@@ -493,6 +496,19 @@ class ImageRegistryPrimitive:
             source=None,
             module_replay_actor=actor,
         )
+
+    def _register_core_coding_image(self, candidate: AgentImage, actor: str) -> ImageRegistrationResult:
+        from agent_libos.images.default_agents.coding import build_coding_agent_image, is_previous_coding_image
+
+        with self._atomic_image_registration(candidate.image_id):
+            row = self.store.get_image(candidate.image_id) if self.store is not None else None
+            upgrade = (
+                row is not None and row[1].get("registered_by") == actor
+                and candidate.image_id not in self.images and candidate == build_coding_agent_image(self.config)
+                and is_previous_coding_image(row[0], candidate)
+            )
+            return self._register(candidate, actor=actor, replace=upgrade, require_capability=False,
+                                  source=None, module_replay_actor=actor)
 
     def _register(
         self,

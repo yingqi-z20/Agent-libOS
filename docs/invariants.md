@@ -33,6 +33,10 @@ longer defines.
 
 ## Current Invariant Groups
 
+- `optional-coding-observations-preserve-finite-grants`: Automatic project guidance reads and CLI snapshots preserve finite filesystem and Git grants for the work that the user requested.
+- `interactive-model-change-rechecks-egress`: A parked PID keeps the labels of its historical context. Switching profiles checks the new model Sink before provider dispatch.
+- `interactive-coding-handoff`: A delivered Human reply and a matching unread-message wait seal each coding turn. Message IDs keep retries in their original turn, and the PID retains its cumulative resource budget.
+- `interactive-model-retry-matches-pause`: A user-requested model retry is bound to the current Host pause, the provider failure's correlation ID and the process state generation.
 - `declared-tool-contracts-preserve-canonical-semantics`: shared field/result
   declarations agree with native/transport schemas, canonical parser cases,
   generated Skill guidance, and result replay. Independent coverage fixtures and

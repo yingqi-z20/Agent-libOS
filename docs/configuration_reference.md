@@ -328,6 +328,11 @@ PY
 | `tools.human_response_payload_max_bytes` | `int` | `131072` | bytes |
 | `tools.human_response_max_depth` | `int` | `32` | — |
 | `tools.human_response_max_nodes` | `int` | `4096` | — |
+| `tools.coding_search_page_size` | `int` | `50` | — |
+| `tools.coding_search_scan_bytes` | `int` | `8388608` | bytes |
+| `tools.coding_search_timeout_s` | `float` | `10.0` | seconds |
+| `tools.coding_line_preview_chars` | `int` | `2000` | characters |
+| `tools.coding_read_lines` | `int` | `100` | — |
 
 ## `shell`
 

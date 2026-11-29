@@ -2,6 +2,50 @@
   "schema_version": 2,
   "invariants": [
     {
+      "id": "optional-coding-observations-preserve-finite-grants",
+      "title": "Automatic guidance reads and CLI snapshots preserve finite grants for the process's requested work.",
+      "lane": "security",
+      "node_ids": [
+        "tests/security/test_coding_workspace.py::test_automatic_guidance_preserves_the_requested_finite_read",
+        "tests/security/test_interactive_coding_flow.py::test_cli_observation_preserves_finite_read_grants[workspace]",
+        "tests/security/test_interactive_coding_flow.py::test_cli_observation_preserves_finite_read_grants[file]",
+        "tests/security/test_interactive_coding_flow.py::test_cli_observation_preserves_finite_read_grants[git]"
+      ],
+      "benchmark_attack_classes": []
+    },
+    {
+      "id": "interactive-model-retry-matches-pause",
+      "title": "An interactive retry resumes only the current Host pause for the selected root's correlated model failure.",
+      "lane": "security",
+      "node_ids": [
+        "tests/security/test_interactive_coding_flow.py::test_retry_checks_current_host_pause_and_refuses_a_stale_failure"
+      ],
+      "benchmark_attack_classes": []
+    },
+    {
+      "id": "interactive-model-change-rechecks-egress",
+      "title": "Rebinding a parked root to another model still checks its labeled historical context before provider dispatch.",
+      "lane": "security",
+      "node_ids": [
+        "tests/security/test_interactive_coding_flow.py::test_switching_a_parked_pid_checks_secret_history_before_new_provider_call"
+      ],
+      "benchmark_attack_classes": []
+    },
+    {
+      "id": "interactive-coding-handoff",
+      "title": "Only a delivered reply followed by a matching human mailbox wait seals an interactive turn. Retries retain their original turn and PID budgets span handoffs.",
+      "lane": "runtime",
+      "node_ids": [
+        "tests/runtime/test_interactive_coding.py::test_only_delivered_output_followed_by_exact_human_wait_seals_a_turn",
+        "tests/providers/test_interactive_coding_entrypoints.py::test_cli_stop_and_restart_freeze_edit_and_command_receipts",
+        "tests/runtime/test_interactive_coding.py::test_external_wake_is_reported_before_explicit_restart",
+        "tests/runtime/test_interactive_coding.py::test_retried_first_input_of_continuation_repairs_the_committed_message_id",
+        "tests/runtime/test_interactive_coding.py::test_prompt_scope_excludes_other_roots_child_taskrun_and_plain_runs",
+        "tests/runtime/test_interactive_coding.py::test_budget_stop_rejects_plain_text_and_restart_creates_fresh_authority"
+      ],
+      "benchmark_attack_classes": []
+    },
+    {
       "id": "declared-tool-contracts-preserve-canonical-semantics",
       "title": "Declared tool semantics agree across native/transport schemas, parser, generated Skill guidance, and result replay; wire-valid Runtime workflows preserve authority and state boundaries.",
       "lane": "runtime",
@@ -36,6 +80,14 @@
       "title": "Primitives enforce capability, policy, approval, and validation before side effects.",
       "lane": "security",
       "node_ids": [
+        "tests/security/test_coding_workspace.py::test_search_and_edit_check_revoked_and_outside_authority",
+        "tests/security/test_coding_workspace.py::test_edit_version_checks_and_preserves_other_bytes",
+        "tests/security/test_coding_workspace.py::test_search_retains_source_labels_and_explains_partial_results",
+        "tests/security/test_tui_presentation.py::test_tool_card_snapshot_requires_publication_and_rechecks_current_sink",
+        "tests/security/test_tui_operations.py::test_project_trust_authority_and_revocation",
+        "tests/security/test_tui_operations.py::test_approved_command_publishes_gated_output_once",
+        "tests/security/test_tui_operations.py::test_rejected_command_and_unknown_dispatch_are_not_retried",
+        "tests/security/test_tui_operations.py::test_reopen_reconciles_approval_and_committed_command_without_reexecution",
         "tests/security/test_filesystem_directory_tools.py::TestFilesystemDirectoryTool::test_filesystem_primitive_enforces_read_limits_without_tool_schema",
         "tests/security/test_filesystem_directory_tools.py::TestFilesystemDirectoryTool::test_directory_primitive_enforces_limit_without_tool_schema",
         "tests/security/test_filesystem_directory_tools.py::TestFilesystemDirectoryTool::test_filesystem_resource_keeps_os_distinct_path_names_separate",
@@ -859,6 +911,8 @@
       "title": "Persistent SQLite RuntimeStores are rejected before database, lease, or sidecar creation when their Host-canonical path is inside the effective local model workspace.",
       "lane": "security",
       "node_ids": [
+        "tests/unit/test_tui_history.py::test_rejects_state_under_project_before_writing",
+        "tests/unit/test_tui_history.py::test_rejects_linked_state_sidecar_without_touching_target",
         "tests/security/test_runtime_store_workspace_isolation.py::test_runtime_store_overlap_rejected_before_sqlite_side_effects[relative]",
         "tests/security/test_runtime_store_workspace_isolation.py::test_runtime_store_overlap_rejected_before_sqlite_side_effects[absolute]",
         "tests/security/test_runtime_store_workspace_isolation.py::test_runtime_store_overlap_rejected_before_sqlite_side_effects[sqlite-uri]",
@@ -3779,6 +3833,7 @@
         "tests/unit/test_resource_manager.py::TestResourceManager::test_resource_kill_finalizes_remaining_processes_after_one_cleanup_failure",
         "tests/unit/test_resource_manager.py::TestResourceManager::test_killed_process_cleanup_attempts_event_and_notifier_after_finalizer_failure",
         "tests/unit/test_resource_manager.py::TestResourceManager::test_child_budget_cannot_exceed_parent_remaining_budget",
+        "tests/security/test_coding_workspace.py::test_automatic_guidance_respects_remaining_read_budget",
         "tests/unit/test_resource_manager.py::TestResourceManager::test_child_count_budget_denial_leaves_no_partial_child",
         "tests/unit/test_resource_manager.py::TestResourceManager::test_jsonrpc_remaining_budget_counts_request_and_response_together",
         "tests/unit/test_resource_manager.py::TestResourceManager::test_mcp_remaining_budget_counts_request_and_response_together",
@@ -4328,6 +4383,8 @@
       "title": "Payload retention is explicit, bounded, monotonic, transactionally audited, and accepts only canonical provenance-bound content-free targets while preserving live recovery evidence.",
       "lane": "runtime",
       "node_ids": [
+        "tests/unit/test_tui_history.py::test_metadata_only_retention_purges_original_patch_on_open",
+        "tests/unit/test_tui_history.py::test_classified_content_omitted_and_patch_digest_checked",
         "tests/unit/test_payload_retention.py::test_effect_maintenance_never_trims_pending_or_unknown_rows",
         "tests/unit/test_payload_retention.py::test_real_persist_full_io_opt_out_view_is_recognized_and_can_be_normalized",
         "tests/runtime/test_payload_retention_contract.py::test_retention_protects_actual_latest_responses_chain_and_tool_call_recovery",
@@ -4473,6 +4530,7 @@
       "title": "Runtime-mediated payload egress is bound to trusted source labels, Host Sink clearance, ordinary authority, and exact one-shot release.",
       "lane": "security",
       "node_ids": [
+        "tests/security/test_tui_workspace.py::test_git_preimage_requires_read_and_preserves_lineage",
         "tests/security/test_agentvfs_data_flow.py::test_secret_commands_deny_before_socket_and_preserve_authority[status]",
         "tests/security/test_agentvfs_data_flow.py::test_secret_commands_deny_before_socket_and_preserve_authority[checkpoint]",
         "tests/security/test_agentvfs_data_flow.py::test_secret_commands_deny_before_socket_and_preserve_authority[rollback]",
@@ -4612,6 +4670,11 @@
         "tests/providers/test_gui_server.py::TestGuiServer::test_human_request_views_redact_conditional_payload_before_exact_release",
         "tests/providers/test_gui_server.py::TestGuiServer::test_gui_presentation_release_does_not_suspend_runnable_process",
         "tests/providers/test_gui_server.py::TestGuiServer::test_gui_conditional_release_survives_reopen_without_duplicate",
+        "tests/security/test_tui_presentation.py::test_project_output_rechecks_human_policy_and_carries_frozen_labels",
+        "tests/security/test_tui_presentation.py::test_sealed_output_presents_its_current_release_card[True]",
+        "tests/security/test_tui_presentation.py::test_sealed_output_presents_its_current_release_card[False]",
+        "tests/security/test_tui_operations.py::test_shell_output_in_labeled_workspace_requires_human_clearance",
+        "tests/security/test_tui_presentation.py::test_tui_approval_requires_current_view_and_revision",
         "tests/providers/test_gui_server.py::TestGuiServer::test_gui_visible_release_is_invalidated_by_sink_registry_generation",
         "tests/providers/test_gui_server.py::TestGuiServer::test_gui_projection_revalidates_trusted_sink_clearance[secret-secret-normal]",
         "tests/providers/test_gui_server.py::TestGuiServer::test_gui_projection_revalidates_trusted_sink_clearance[normal-normal-public]",
@@ -5712,6 +5775,7 @@
         "tests/security/test_semantic_approval_preview_trust.py::test_projection_from_dict_rejects_cross_variant_pollution[pollution3]",
         "tests/security/test_semantic_approval_preview_trust.py::test_preview_rejects_action_projection_substitution_and_line_controls",
         "tests/security/test_human_terminal_safe_encoding.py::test_external_preview_and_host_evidence_use_the_same_safe_encoding",
+        "tests/security/test_tui_presentation.py::test_public_card_encodes_untrusted_fields_and_uses_canonical_preview",
         "tests/security/test_human_terminal_safe_encoding.py::test_git_reference_terminal_rows_are_role_bound_and_do_not_echo_secret_refs",
         "tests/security/test_human_terminal_safe_encoding.py::test_every_unicode_format_control_is_encoded",
         "tests/providers/test_semantic_privacy.py::test_low_sensitivity_filesystem_approval_identity_remains_human_readable",

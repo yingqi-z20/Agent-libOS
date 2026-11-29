@@ -17,7 +17,7 @@ class HumanPresentationService:
     @staticmethod
     def normalize(value: str) -> str:
         selected = str(value).strip().lower()
-        if selected != "gui":
+        if selected not in {"gui", "tui"}:
             raise ValidationError(f"unsupported Human presentation: {value}")
         return selected
 

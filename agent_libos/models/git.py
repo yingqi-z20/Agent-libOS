@@ -123,6 +123,13 @@ class GitStatusResult:
 
 
 @dataclass(frozen=True, slots=True)
+class GitCommitFile:
+    mode: str
+    size_bytes: int | None
+    content: bytes | None
+
+
+@dataclass(frozen=True, slots=True)
 class GitDiffResult:
     repository_id: str
     worktree_id: str
@@ -250,6 +257,7 @@ class GitPullRequest:
 
 __all__ = [
     "GitCommit",
+    "GitCommitFile",
     "GitDiffResult",
     "GitErrorCode",
     "GitOperationResult",

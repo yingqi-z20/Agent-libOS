@@ -3532,6 +3532,12 @@ class TestRuntimeShutdown:
                 provider=provider,
             ),
             "output": lambda: runtime.human.output(pid, "rejected output"),
+            "present_delivered_output": lambda: runtime.human.present_delivered_output(
+                pid,
+                request_id,
+                presentation="tui",
+                provider=provider,
+            ),
             "present_request_view": lambda: runtime.human.present_request_view(
                 request,
                 presentation="gui",

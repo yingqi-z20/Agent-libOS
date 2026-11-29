@@ -53,6 +53,7 @@ from agent_libos.utils.public_errors import (
 )
 
 if TYPE_CHECKING:
+    from agent_libos.runtime.coding_guidance import CodingGuidance
     from agent_libos.capability.manager import CapabilityManager
     from agent_libos.evidence import PayloadRetentionMaintenance
     from agent_libos.human.manager import HumanObjectManager
@@ -140,6 +141,7 @@ class Runtime:
     lifecycle: RuntimeLifecycle
     blocking_work: Any
     capability: CapabilityManager
+    coding_guidance: CodingGuidance
     llms: LLMProfileRegistry
     ratings: AgentRatingManager
     resources: ResourceManager

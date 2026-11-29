@@ -31,6 +31,7 @@ from agent_libos.llm.client import (
     LLMTransientError,
     llm_error_internal_observation,
 )
+from agent_libos.llm.interactive import conversation_for
 from agent_libos.llm.action_parser import parse_json_action
 from agent_libos.llm.context_memory import (
     LLM_CONTEXT_MAINTENANCE_RESOURCE,
@@ -427,9 +428,11 @@ class LLMProcessExecutor:
         task_runs: TaskRunLLMHook | None = None,
         host_semantic_result_observer: Callable[..., None] | None = None,
         file_resource_resolver: Callable[[str], str] | None = None,
+        load_project_guidance: Callable[[str], bool] | None = None,
     ) -> None:
         self.config = config or DEFAULT_CONFIG
         self._file_resource_resolver = file_resource_resolver
+        self._load_project_guidance = load_project_guidance
         self._unit_of_work = unit_of_work
         self._processes = unit_of_work.processes
         self._objects = unit_of_work.objects
@@ -2073,9 +2076,16 @@ class LLMProcessExecutor:
             pending_message_notice=pending_message_notice,
             reopen_digest=reopen_digest,
         )
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": build_system_prompt(image)},
-        ]
+        system_prompt = build_system_prompt(image)
+        if conversation := conversation_for(pid):
+            system_prompt += (
+                "\n\nHost interactive completion contract: finish each user turn by reporting the result "
+                "and asking what to do next via human_output, then block in receive_process_messages "
+                "using the Host input filters below. The image's terminal review and exit sequence "
+                "applies only when the human explicitly asks to end the session."
+            )
+            user_prompt += "\n\n" + conversation.instruction()
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         user_message: dict[str, Any] = {
             "role": "user",
             "content": user_prompt,
@@ -2411,7 +2421,7 @@ class LLMProcessExecutor:
                 decision={"error": error},
             )
             return {"ok": False, "error": error}
-        process = self._ensure_process_memory_view(pid, process)
+        process = self._prepare_project_memory_view(pid, process)
 
         self._notify_interrupt_messages(pid)
         pending_message_notice = self._pending_message_notice(pid)
@@ -2665,6 +2675,12 @@ class LLMProcessExecutor:
             volatile_payloads=self._provider_continuation_payloads,
         )
 
+    def _prepare_project_memory_view(self, pid: str, process: Any) -> Any:
+        if process.image_id == self.config.runtime.coding_image_id and self._load_project_guidance:
+            if self._load_project_guidance(pid):
+                process = self._process.get(pid)
+        return self._ensure_process_memory_view(pid, process)
+
     def _ensure_process_memory_view(self, pid: str, process: Any) -> Any:
         if process.memory_view is not None:
             return process
@@ -2683,6 +2699,7 @@ class LLMProcessExecutor:
             self._process.pause_for_host_resume(
                 pid,
                 f"Retryable LLM provider failure: {durable_error}",
+                correlation_id=public_error["correlation_id"],
             )
             self._audit.record(
                 actor=pid,

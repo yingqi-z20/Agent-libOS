@@ -1842,6 +1842,7 @@ def _process_exit_model_projection(value: Any) -> Any:
                 "review_token",
                 "requirements",
                 "available_evidence_tools",
+                "command_verification",
                 "missing_work_hints",
                 "unread_human_message_count",
                 "required_evidence_shape",

@@ -18,6 +18,11 @@ from typing import Any
 from pydantic import ValidationError as PydanticValidationError
 
 from agent_libos.capability.manager import CapabilityManager
+from agent_libos.llm.interactive import coding_root, interactive_coding
+from agent_libos.api.tui.errors import WorkbenchInputError
+from agent_libos.api.interactive_coding import (
+    MODEL_RETRY_NOTICE, budget_notice, can_retry_model, restart_coding, retry_model, stop_coding,
+)
 from agent_libos.config import DEFAULT_CONFIG, AgentLibOSConfig, load_config_file, load_config_from_project_root
 from agent_libos.evidence import (
     PayloadRetentionCursor,
@@ -302,6 +307,11 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    tui = sub.add_parser(
+        "tui",
+        help="Open the interactive terminal coding workbench (the default in a terminal with no arguments)",
+    )
+    tui.add_argument("project", nargs="?", default=".", help="Project directory. Defaults to the current directory.")
     sub.add_parser("init", help="Initialize a runtime database")
     sub.add_parser("demo", help="Run the deterministic coding-agent demo")
     sub.add_parser("audit", help="Print audit trace")
@@ -432,7 +442,17 @@ def _parse_cli_args(
     argv: list[str] | None,
 ) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     parser = _build_cli_parser()
-    return parser, parser.parse_args(argv)
+    selected_argv = sys.argv[1:] if argv is None else argv
+    if not selected_argv and _interactive_terminal():
+        selected_argv = ["tui"]
+    return parser, parser.parse_args(selected_argv)
+
+
+def _interactive_terminal() -> bool:
+    return all(
+        stream is not None and stream.isatty()
+        for stream in (sys.stdin, sys.stdout)
+    )
 
 
 def _add_semantic_parser_args(parser: argparse.ArgumentParser) -> None:
@@ -1348,7 +1368,21 @@ def _dispatch_cli_command_with_shutdown(
 
 def main(argv: list[str] | None = None) -> None:
     parser, args = _parse_cli_args(argv)
+    if args.command == "tui" and not _interactive_terminal():
+        parser.error("tui needs an interactive terminal for both input and output")
     selected_config = _load_runtime_config(args.config, parser)
+    if args.command == "tui":
+        from agent_libos.api.tui import launch
+
+        launch(
+            Path(args.project),
+            db=args.db,
+            config=selected_config,
+            module_manifests=args.module_manifest,
+            trusted_modules=args.trusted_module,
+            trusted_module_sha256=args.trusted_module_sha256,
+        )
+        return
     if args.command == "modules" and args.modules_command == "verify":
         return _print_json(_verify_module_manifest(selected_config, args))
     if args.command == "store":
@@ -2291,6 +2325,55 @@ async def _run_message_command(
     }
 
 
+def _interactive_finished(runtime: Runtime, target: Any, state: dict[str, Any]) -> bool:
+    if target.status not in _TERMINAL_PROCESS_STATUSES:
+        if target.status == ProcessStatus.PAUSED:
+            pause = (target.pid, target.state_generation)
+            if state.get("announced_pause") != pause and can_retry_model(runtime, target):
+                print(MODEL_RETRY_NOTICE, file=sys.stderr, flush=True)
+                state["announced_pause"] = pause
+        return False
+    notice = budget_notice(runtime, target.pid)
+    if not notice and state.get("stopped") != target.pid:
+        return True
+    if state.get("announced") != target.pid:
+        print(notice or "Stopped. Use /restart <new task>.", file=sys.stderr, flush=True)
+        state["announced"] = target.pid
+    return False
+
+
+def _observe_cli_coding_turn(runtime: Runtime, args: argparse.Namespace, state: dict[str, Any], human: str):
+    process = runtime.process.get(state["pid"])
+    if "journal" not in state and coding_root(process, runtime.config.runtime.coding_image_id):
+        from agent_libos.api.cli_coding_turns import CliCodingTurns
+        state["journal"] = CliCodingTurns(runtime, getattr(args, "db", ":memory:"), human, args.message_channel)
+    journal = state.get("journal")
+    if journal:
+        journal.observe(process.pid)
+    return journal
+
+
+async def _advance_interactive_cli(runtime, args, state, human, queue, posted, remaining):
+    process = runtime.process.get(state["pid"])
+    if not coding_root(process, runtime.config.runtime.coding_image_id):
+        return await runtime.scheduler.arun_until_idle(runtime.arun_process_once, max_quanta=remaining)
+    journal = state.get("journal")
+    if journal is None or journal.selected != process.pid:
+        journal = _observe_cli_coding_turn(runtime, args, state, human)
+    with interactive_coding(process, runtime.config.runtime.coding_image_id, human, args.message_channel, journal.guard):
+        task = asyncio.create_task(runtime.scheduler.arun_until_idle(
+            runtime.arun_process_once, max_quanta=1, cancel_inflight_on_budget_exhaustion=False))
+    while not task.done():
+        done, _ = await asyncio.wait({task}, timeout=runtime.scheduler.poll_interval_s)
+        if done:
+            break
+        command = _drain_interactive_queue(runtime, queue, state, human, args.message_channel, posted)
+        if command in {"exit", "eof"}:
+            state["detaching"] = True
+            break
+    return await task
+
+
 async def _run_interactive_command(runtime: Runtime, args: argparse.Namespace) -> dict[str, Any]:
     target_pid = args.pid or _single_active_process_pid(runtime)
     if target_pid is None:
@@ -2315,17 +2398,21 @@ async def _run_interactive_command(runtime: Runtime, args: argparse.Namespace) -
         else args.max_quanta
     )
     selected_human = args.human or runtime.config.runtime.default_human
+    args.message_channel = runtime.messages.normalize_channel(args.message_channel)
     try:
         while remaining is None or remaining > 0:
+            _observe_cli_coding_turn(runtime, args, state, selected_human)
             command = _drain_interactive_queue(runtime, queue, state, selected_human, args.message_channel, posted)
             if command in {"exit", "eof"}:
                 break
 
-            batch = await runtime.scheduler.arun_until_idle(runtime.arun_process_once, max_quanta=remaining)
+            batch = await _advance_interactive_cli(runtime, args, state, selected_human, queue, posted, remaining)
             results.extend(batch)
             if remaining is not None:
                 remaining -= len(batch)
 
+            if state.get("detaching"):
+                break
             processed = _process_interactive_terminal_outputs(runtime, selected_human)
             if processed:
                 runtime.audit.record(
@@ -2340,7 +2427,7 @@ async def _run_interactive_command(runtime: Runtime, args: argparse.Namespace) -
                 break
 
             target = runtime.process.get(state["pid"])
-            if target.status in _TERMINAL_PROCESS_STATUSES:
+            if _interactive_finished(runtime, target, state):
                 break
             _show_pending_interactive_human_request(runtime, selected_human, state)
             if batch or processed:
@@ -2355,8 +2442,17 @@ async def _run_interactive_command(runtime: Runtime, args: argparse.Namespace) -
                 break
     finally:
         stop.set()
+        journal = state.get("journal")
+        turns = []
+        if journal:
+            try:
+                journal.observe(state["pid"])
+                turns = journal.summaries()
+            finally:
+                journal.close()
     return {
         "interactive": True,
+        **({"turns": turns} if journal else {}),
         "target_pid": state["pid"],
         "posted_messages": posted,
         "results": results,
@@ -5484,7 +5580,7 @@ def _print_interactive_help(target_pid: str) -> None:
         (
             f"Interactive human input target: {target_pid}\n"
             "Plain text sends a normal message, or answers the currently displayed Human request.\n"
-            "Process commands: /message <text>, /interrupt <text>, /pid <pid>, /help, /exit.\n"
+            "Process commands: /message <text>, /interrupt <text>, /pid <pid>, /stop, /retry, /restart <new task>, /diff [turn], /help, /exit.\n"
             "Displayed-request commands: /answer <text>, /approve, /reject, /allow, /ask."
         ),
         file=sys.stderr,
@@ -5568,21 +5664,74 @@ def _handle_interactive_line(
         _clear_interactive_human_fence(state)
         print(f"Target process: {pid}", file=sys.stderr, flush=True)
         return None
+    if _coding_cli_command(runtime, parsed, state, human, channel):
+        return None
     if command == "message":
+        if runtime.process.get(state["pid"]).status in _TERMINAL_PROCESS_STATUSES:
+            print("Process stopped. Use /restart <new task>.", file=sys.stderr, flush=True)
+            return None
         kind = ProcessMessageKind(str(parsed["kind"]))
-        message = runtime.human.send_process_message(
-            state["pid"],
-            str(parsed["body"]),
-            kind=kind,
-            human=human,
-            channel=channel,
-            payload={"source": "cli.interactive"},
-        )
+        journal = state.get("journal")
+        send = journal.send if journal else runtime.human.send_process_message
+        try:
+            message = send(
+                state["pid"],
+                str(parsed["body"]),
+                kind=kind,
+                human=human,
+                channel=channel,
+                payload={"source": "cli.interactive"},
+            )
+        except WorkbenchInputError as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+            return None
         summary = _message_cli_summary(message)
         posted.append(summary)
         print(f"Sent {message.kind.value} message {message.message_id} -> {message.recipient_pid}", file=sys.stderr, flush=True)
         return None
     return None
+
+
+def _coding_cli_command(runtime, parsed, state, human, channel) -> bool:
+    command = parsed["command"]
+    if command == "retry":
+        if not retry_model(runtime, state["pid"]):
+            print("No interrupted model request to retry.", file=sys.stderr, flush=True)
+        return True
+    if command == "diff":
+        journal = state.get("journal")
+        try:
+            detail = journal.review(state["pid"], parsed["body"]) if journal else "No coding turn selected"
+        except LibOSError:
+            detail = "Turn review protected or unavailable"
+        print(detail, file=sys.stderr, flush=True)
+        return True
+    if command == "restart":
+        try:
+            # A handoff or stop can share an input batch with /restart.
+            # Seal its patch before the new PID begins changing the workspace.
+            journal = state.get("journal")
+            previous = journal.observe(state["pid"]) if journal else None
+            pid = restart_coding(runtime, state["pid"], parsed["body"], human, channel)
+        except LibOSValidationError as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+            return True
+        if previous and previous.status == "running":
+            # A matching mailbox wait can precede a report. Restart cancels
+            # that PID even though the old turn never reached a handoff.
+            journal.observe(previous.pid)
+        state["pid"] = pid
+        _clear_interactive_human_fence(state)
+        print(f"Restarted with process {pid}", file=sys.stderr, flush=True)
+        return True
+    if command == "stop":
+        target = runtime.process.get(state["pid"])
+        if stop_coding(runtime, target, human, channel):
+            state["stopped"] = target.pid
+            if journal := state.get("journal"):
+                journal.observe(target.pid)
+        return True
+    return False
 
 
 def _parse_interactive_line(line: str) -> dict[str, Any]:
@@ -5598,6 +5747,17 @@ def _parse_interactive_line(line: str) -> dict[str, Any]:
         return {"command": "exit"}
     if command in {"help", "h", "?"}:
         return {"command": "help"}
+    if command == "diff":
+        return {"command": "diff", "body": body}
+    if command == "restart":
+        if not body:
+            print("Use /restart <new task>.", file=sys.stderr, flush=True)
+            return {}
+        return {"command": "restart", "body": body}
+    if command == "stop":
+        return {"command": "stop"}
+    if command == "retry" and not body:
+        return {"command": "retry"}
     if command in {"pid", "target"}:
         if not body:
             raise SystemExit("/pid requires a process id")
@@ -5669,7 +5829,7 @@ def _handle_interactive_human_response(
     shown_preview_sha256: str | None = None,
 ) -> bool:
     stripped = line.strip()
-    if not stripped or stripped.startswith(("/message", "/m", "/interrupt", "/i", "/pid", "/target", "/help", "/exit", "/quit")):
+    if not stripped or stripped.startswith(("/message", "/m", "/interrupt", "/i", "/pid", "/target", "/help", "/exit", "/quit", "/restart", "/stop", "/diff")):
         return False
     request = _interactive_input_request_by_id(
         runtime,

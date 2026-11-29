@@ -425,8 +425,8 @@ class ProcessMessageManager:
             if messages or not block:
                 return messages
             process = self._require_process(pid)
-            wait_state = self._message_wait_state(filters)
-            self._transitions.transition(
+            wait_state = self._message_wait_state({**filters, "include_acked": True} if include_acked else filters)
+            waiting = self._transitions.transition(
                 pid,
                 ProcessStatus.WAITING_EVENT,
                 expected_revision=process.revision,
@@ -438,7 +438,8 @@ class ProcessMessageManager:
                 actor=pid,
                 action="process.message.wait",
                 target=f"process:{pid}",
-                decision={"filters": filters, "block": True},
+                decision={"filters": filters, "block": True, "include_acked": include_acked,
+                          "state_generation": waiting.state_generation},
             )
         raise ProcessMessageWaitRequired(
             recipient_pid=pid,
@@ -489,8 +490,8 @@ class ProcessMessageManager:
             if messages or not block:
                 return messages, matching_count
             process = self._require_process(pid)
-            wait_state = self._message_wait_state(filters)
-            self._transitions.transition(
+            wait_state = self._message_wait_state({**filters, "include_acked": True} if include_acked else filters)
+            waiting = self._transitions.transition(
                 pid,
                 ProcessStatus.WAITING_EVENT,
                 expected_revision=process.revision,
@@ -502,7 +503,8 @@ class ProcessMessageManager:
                 actor=pid,
                 action="process.message.wait",
                 target=f"process:{pid}",
-                decision={"filters": filters, "block": True},
+                decision={"filters": filters, "block": True, "include_acked": include_acked,
+                          "state_generation": waiting.state_generation},
             )
         raise ProcessMessageWaitRequired(
             recipient_pid=pid,

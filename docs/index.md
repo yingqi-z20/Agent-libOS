@@ -15,6 +15,7 @@ receipt.
 | --- | --- | --- |
 | Run the token-free local demo | [README quick start](../README.md#3-to-5-minute-quick-start) | [Troubleshooting](troubleshooting.md) |
 | Use the CLI | [CLI guide](cli.md) | [Machine-generated exhaustive CLI reference](cli_reference.md) |
+| Work on code in the terminal | [Terminal workbench](cli.md#terminal-workbench) | [Model configuration](../README.md#real-llm-configuration) |
 | Configure the Runtime | [Configuration guide](configuration.md) | [Machine-generated exhaustive field reference](configuration_reference.md) |
 | Embed the Runtime in Python | [Python API](python_api.md) | [Runtime model](runtime_model.md), [providers](providers.md) |
 | Use the desktop console | [Model and credential setup](gui.md#configure-a-model-before-the-first-task), [first-task path](gui.md#first-task-user-path) | [GUI workspace reference](gui.md#current-workspace), [development and API boundary](gui.md#development) |
