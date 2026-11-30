@@ -26,6 +26,9 @@ if TYPE_CHECKING:
     from agent_libos.api.tui.controller import Workbench
 
 
+_TURN_TIMEOUT_S = 300 if os.name == "nt" else 120
+
+
 def _review_in(value: Any) -> dict[str, Any] | None:
     """Read the completion contract from exactly the prompt delivered to the client."""
     if isinstance(value, str):
@@ -133,6 +136,13 @@ def _until(workbench: Workbench, condition: Callable[[dict[str, Any]], bool]) ->
         time.sleep(0.05)
 
 
+def _completed_turn(workbench: Workbench) -> dict[str, Any]:
+    # Queue one observation behind the submitted turn on its single worker.
+    state = workbench._worker.submit(workbench.snapshot).result(timeout=_TURN_TIMEOUT_S)
+    assert state["turns"] and not state["busy"], state
+    return state
+
+
 def _turn(
     workbench: Workbench, runtime: Runtime, prompt: str, *, content: str, reply: str
 ) -> tuple[str, _EditModel]:
@@ -140,7 +150,7 @@ def _turn(
     runtime.llm.client = model
     request_id = f"write-{content.strip()}"
     turn_id = workbench.submit(prompt, request_id=request_id)
-    state = _until(workbench, lambda snap: not snap["busy"])
+    state = _completed_turn(workbench)
     assert reply in [item["text"] for item in state["items"]], (state, model.actions)
     assert model.next_step == "done", model.actions
     assert workbench.submit(prompt, request_id=request_id) == turn_id
@@ -148,7 +158,7 @@ def _turn(
     return turn_id, model
 
 
-@pytest.mark.timeout(300 if os.name == "nt" else 120)
+@pytest.mark.timeout(2 * _TURN_TIMEOUT_S)
 @pytest.mark.skipif(shutil.which("git") is None, reason="requires a host Git executable")
 @pytest.mark.parametrize("replace_attachment", [False, True], ids=["original-attachment", "changed-attachment"])
 def test_file_attachment_changes_and_prior_reply_survive_reopening(
@@ -229,7 +239,7 @@ def test_direct_command_can_be_reviewed_once_and_replayed_after_restart(tmp_path
         assert not runtime.store.list_llm_calls()
 
 
-@pytest.mark.timeout(300 if os.name == "nt" else 120)
+@pytest.mark.timeout(_TURN_TIMEOUT_S)
 def test_keyboard_coding_workflow_reopens_the_reviewed_file(tmp_path: Path) -> None:
     from textual import events
     from textual.widgets import Static
@@ -256,8 +266,8 @@ def test_keyboard_coding_workflow_reopens_the_reviewed_file(tmp_path: Path) -> N
             app.composer.post_message(events.Paste("#2-2 写入 result.txt"))
             await pilot.press("enter")
             await app.workers.wait_for_complete()
-            await asyncio.to_thread(_until, bench, lambda s: bool(s["turns"]) and not s["busy"]
-                                    and any(i["text"] == reply for i in s["items"]))
+            finished = await asyncio.to_thread(_completed_turn, bench)
+            assert any(item["text"] == reply for item in finished["items"]), finished
             await app.refresh_view()
             assert any("TANGERINE-SOURCE" in p for p in model.prompts)
             assert any("python\nprint('kumquat')" in getattr(widget.content, "plain", "")
