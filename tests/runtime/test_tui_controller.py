@@ -22,6 +22,10 @@ from agent_libos.substrate import LocalResourceProviderSubstrate
 from tests.providers.test_tui_workbench import _workbench
 
 
+# Model preparation includes durable writes before the worker reaches either barrier.
+_MODEL_PREPARATION_TIMEOUT_S = 30
+
+
 @contextmanager
 def _runtime(project: Path, *, retain: bool = True) -> Iterator[tuple[Runtime, History]]:
     config = replace(DEFAULT_CONFIG, llm=replace(DEFAULT_CONFIG.llm, persist_full_io=retain))
@@ -272,7 +276,7 @@ def test_detach_interrupts_pending_model_call_and_releases_runtime(tmp_path):
             bench.set_trust(True)
             turn = bench.submit("wait for model")
             pid = history.get_turn(turn).pid
-            assert started.wait(5)
+            assert started.wait(_MODEL_PREPARATION_TIMEOUT_S)
             bench.begin_close()
             assert interrupted.wait(2)
         assert can_retry_model(rt, rt.process.get(pid))
@@ -301,7 +305,7 @@ def test_detach_before_model_dispatch_preserves_call_budget(tmp_path, monkeypatc
             turn = bench.submit("prepare model request")
             pid = history.get_turn(turn).pid
             try:
-                assert prepared.wait(5)
+                assert prepared.wait(_MODEL_PREPARATION_TIMEOUT_S)
                 bench.begin_close()
             finally:
                 resume.set()
