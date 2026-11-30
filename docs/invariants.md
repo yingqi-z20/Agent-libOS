@@ -1570,7 +1570,7 @@ longer defines.
 - Per-change Python CI exercises 3.11 and 3.14 on Ubuntu and the complete
   deterministic `all` lane on native Windows Python 3.11 with Deno and the
   optional PTY dependency installed. A separate configured Python 3.11 matrix
-  runs the required host-filesystem-identity nodes on Ubuntu, macOS 14, and
+  runs the required host-filesystem-identity nodes on Ubuntu, macOS 15, and
   Windows with `--fail-on-skip`. Python 3.12/3.13 are inside the declared package range but
   are not separate root-runtime jobs, and broader macOS runtime behavior remains
   environment-gated. Windows CI does not create guarantees the implementation

@@ -2039,7 +2039,6 @@ def test_release_workflow_preserves_and_clean_installs_validated_artifacts() -> 
     assert python_matrix["lane"] == [
         "unit",
         "self-evolution",
-        "providers",
     ]
     assert python_matrix["include"] == [
         {
@@ -2100,6 +2099,26 @@ def test_release_workflow_preserves_and_clean_installs_validated_artifacts() -> 
         {
             "python-version": "3.14",
             "lane": "benchmark",
+            "shard_args": "--shard-count 2 --shard-index 1",
+        },
+        {
+            "python-version": "3.11",
+            "lane": "providers",
+            "shard_args": "--shard-count 2 --shard-index 0",
+        },
+        {
+            "python-version": "3.11",
+            "lane": "providers",
+            "shard_args": "--shard-count 2 --shard-index 1",
+        },
+        {
+            "python-version": "3.14",
+            "lane": "providers",
+            "shard_args": "--shard-count 2 --shard-index 0",
+        },
+        {
+            "python-version": "3.14",
+            "lane": "providers",
             "shard_args": "--shard-count 2 --shard-index 1",
         },
     ]

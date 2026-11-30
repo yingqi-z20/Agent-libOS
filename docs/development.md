@@ -322,9 +322,9 @@ are zero-based, and every shard must contain at least one selected test file.
 Timeout exits with status 124 after terminating the process group/tree.
 Standard lanes deselect `postgres` tests because the PostgreSQL CI
 service runs them separately with `pytest -m postgres --run-postgres`. Linux CI
-splits runtime into four file-weighted shards and benchmark into two per Python
-version. It uses a 480-second process deadline for those lanes and 360 seconds
-for the other standard lanes, within a 15-minute step. The Windows
+uses four runtime shards, two benchmark shards, and two provider shards per
+Python version. The process deadline is 480 seconds for runtime and benchmark
+and 360 seconds for the other standard lanes, within a 15-minute step. The Windows
 matrix uses explicit file shards and a 1,400-second process deadline within a
 25-minute step; those
 larger limits cover platform and runner variance rather than a different test

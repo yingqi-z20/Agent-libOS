@@ -265,7 +265,7 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.14"]
-        lane: ["unit", "self-evolution", "providers"]
+        lane: ["unit", "self-evolution"]
         include:
           - python-version: "3.11"
             lane: runtime
@@ -302,6 +302,18 @@ jobs:
             shard_args: --shard-count 2 --shard-index 0
           - python-version: "3.14"
             lane: benchmark
+            shard_args: --shard-count 2 --shard-index 1
+          - python-version: "3.11"
+            lane: providers
+            shard_args: --shard-count 2 --shard-index 0
+          - python-version: "3.11"
+            lane: providers
+            shard_args: --shard-count 2 --shard-index 1
+          - python-version: "3.14"
+            lane: providers
+            shard_args: --shard-count 2 --shard-index 0
+          - python-version: "3.14"
+            lane: providers
             shard_args: --shard-count 2 --shard-index 1
 
     steps:
