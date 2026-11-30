@@ -90,7 +90,7 @@ def test_reopen_recovers_waiting_pid_then_uses_selected_model_and_attachment(tmp
     project, state = tmp_path / "src", tmp_path / "host"
     project.mkdir()
     state.mkdir(mode=0o700)
-    (project / "guide").write_text("新文件内容\n")
+    (project / "guide").write_text("新文件内容\n", encoding="utf-8")
     with _workbench(project, state) as (bench, rt):
         rt.llm.client = ReplyAndWait()
         bench.set_trust(True)
@@ -673,7 +673,7 @@ def test_supplement_during_command_approval_stays_in_current_turn(tmp_path):
     project, state = tmp_path / "src", tmp_path / "host"
     project.mkdir()
     state.mkdir(mode=0o700)
-    (project / "note.txt").write_text("待核对的补充\n")
+    (project / "note.txt").write_text("待核对的补充\n", encoding="utf-8")
     with _workbench(project, state) as (bench, rt):
         model = CheckThenReply()
         rt.llm.client = model

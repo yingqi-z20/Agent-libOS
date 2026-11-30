@@ -390,7 +390,7 @@ jobs:
         include:
           - runner: ubuntu-latest
             marker: platform_linux
-          - runner: macos-14
+          - runner: macos-15
             marker: platform_darwin
           - runner: windows-latest
             marker: platform_windows
@@ -489,7 +489,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-14]
+        os: [windows-latest, macos-15]
 
     name: mcp native transport (${{ matrix.os }})
 

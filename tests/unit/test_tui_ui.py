@@ -33,6 +33,28 @@ def test_poll_timer_uses_host_interval() -> None:
     asyncio.run(scenario())
 
 
+def test_snapshot_finishing_after_shutdown_leaves_the_screen_closed() -> None:
+    async def scenario():
+        bench = WorkbenchFixture()
+        app = WorkbenchApp(bench)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_snapshot(method):
+            started.set()
+            await release.wait()
+            return method()
+
+        with patch.object(app, "poll"), patch.object(app, "call", delayed_snapshot):
+            async with app.run_test():
+                refresh = asyncio.create_task(app.refresh_view())
+                await started.wait()
+            release.set()
+            await refresh
+        assert app.state == {}
+
+    asyncio.run(scenario())
+
+
 def test_composer_and_filtered_pickers_support_cjk_newlines_and_paste() -> None:
     async def scenario():
         bench = WorkbenchFixture()

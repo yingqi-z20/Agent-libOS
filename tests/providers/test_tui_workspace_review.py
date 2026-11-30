@@ -53,7 +53,7 @@ def test_file_picker_and_range_use_workspace_primitive_and_exact_content(project
 
 def test_only_prose_references_attach_files_and_sentence_punctuation_is_optional(project):
     root, runtime, pid = project
-    (root / "main.py").write_text("one\ntwo\n", encoding="utf-8")
+    (root / "main.py").write_bytes(b"one\ntwo\n")
     (root / "bang!").write_text("exact", encoding="utf-8")
     text = (
         "Explain `@dataclass` and ``a ` @other`` or \\@literal.\n"
@@ -428,6 +428,27 @@ def test_unrepresentable_directory_entry_keeps_snapshot_partial(project, monkeyp
 def _review_git(root, *args):
     subprocess.run(["git", "-c", "user.name=Host", "-c", "user.email=host@example.test",
                     "-c", "commit.gpgsign=false", *args], cwd=root, check=True, capture_output=True)
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="requires git")
+@pytest.mark.parametrize("tracks_mode", [False, True])
+def test_committed_file_with_unknown_execute_bit_respects_git_filemode(project, monkeypatch, tracks_mode):
+    root, runtime, pid = project
+    _review_git(root, "init", "-q")
+    _review_git(root, "config", "core.fileMode", str(tracks_mode).lower())
+    _review_git(root, "commit", "--allow-empty", "-qm", "baseline")
+    (root / "sample").write_bytes(b"unchanged\n")
+    read_bytes = runtime.filesystem.read_bytes
+
+    def read_without_mode(*args, **kwargs):
+        return replace(read_bytes(*args, **kwargs), owner_executable=None)
+
+    monkeypatch.setattr(runtime.filesystem, "read_bytes", read_without_mode)
+    before = capture_snapshot(runtime, pid)
+    _review_git(root, "add", "sample")
+    _review_git(root, "commit", "-qm", "record sample")
+    delta = turn_diff(before, capture_snapshot(runtime, pid, baseline=before))
+    assert delta.text == ("[unable to compare fully]\nsample\n" if tracks_mode else "[no changes]")
 
 
 @pytest.mark.skipif(not shutil.which("git"), reason="requires git")

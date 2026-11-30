@@ -374,14 +374,20 @@ def _capture_preimages(
 
 
 def _normalize_worktree_files(runtime: Runtime, pid: str, snap: Snapshot, modes: dict[str, str | None]) -> None:
-    # When fileMode is disabled, Git stages newly added regular files as
-    # 100644 even if the underlying filesystem reports an execute bit.
-    executable = {path: item for path, item in snap.files.items()
-                  if item and modes.get(path) is None and item.mode == "100755"}
-    if executable and not runtime.git.worktree_tracks_file_mode(pid):
-        for path, item in executable.items():
+    new_files = {}
+    observed = []
+    for path, item in snap.files.items():
+        if item is None or item.data is None:
+            continue
+        if modes[path] is None and item.mode != "100644":
+            new_files[path] = item
+        if not item.incomplete:
+            observed.append(path)
+    # With core.fileMode disabled, Git stages a new regular file as 100644
+    # even when the provider cannot report an owner-execute bit (e.g. Win32).
+    if new_files and not runtime.git.worktree_tracks_file_mode(pid):
+        for path, item in new_files.items():
             snap.files[path] = replace(item, mode="100644")
-    observed = [path for path, item in snap.files.items() if item and item.data is not None and not item.incomplete]
     if observed:
         snap.worktree_encodings = runtime.git.worktree_encodings(pid, observed)
     observed_crlf = {path for path in observed if b"\r\n" in snap.files[path].data}

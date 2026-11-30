@@ -173,11 +173,12 @@ def test_lf_numbering_and_diff_cover_the_exact_merged_line(work):
     assert path.read_bytes() == before.replace(" old\n", "").encode()
 
 
-def test_line_paging_preserves_preview_when_only_the_page_budget_is_short(work):
+@pytest.mark.parametrize("ending", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_line_paging_preserves_preview_when_only_the_page_budget_is_short(work, ending):
     root, runtime, pid, _ = work
     path = root / "many"
-    row = "x" * 398 + "\n"
-    path.write_text(row * 81)
+    row = "x" * 398 + ending
+    path.write_bytes(row.encode("ascii") * 81)
     ctx = ToolContext(runtime=runtime, pid=pid, call_id="rows", trace_id="test")
     tool = ReadFileLinesTool()
     page = tool.run(ReadLinesArgs(path=path.name, count=81), ctx)

@@ -348,7 +348,7 @@ class WorkbenchApp(App[None]):
         )
 
     def poll(self) -> None:
-        if not self.view_lock.locked():
+        if self.is_running and not self.view_lock.locked():
             self.run_worker(self.refresh_view(), name="snapshot")
 
     async def refresh_view(self) -> None:
@@ -356,8 +356,11 @@ class WorkbenchApp(App[None]):
             try:
                 new_state = await self.call(self.controller.snapshot)
             except Exception as exc:
-                self.poll_error = problem_text(exc)
-                self.update_notice()
+                if self.is_running:
+                    self.poll_error = problem_text(exc)
+                    self.update_notice()
+                return
+            if not self.is_running:
                 return
             if self._revocation is not None and new_state["trusted"]:
                 # A snapshot already dispatched before the operator revoked trust.

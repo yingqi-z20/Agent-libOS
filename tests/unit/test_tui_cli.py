@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from rich.text import Text
 
 from agent_libos.api import cli
 from agent_libos.config import DEFAULT_CONFIG
@@ -55,7 +56,7 @@ def test_noninteractive_cli_reports_usage(monkeypatch, capsys, stdin, stdout, ar
     with pytest.raises(SystemExit) as error:
         cli.main(argv)
     assert error.value.code == 2
-    assert "usage: agent-libos" in capsys.readouterr().err
+    assert "usage: agent-libos" in Text.from_ansi(capsys.readouterr().err).plain
 
 
 def test_tui_help_is_available_without_a_terminal(monkeypatch, capsys) -> None:

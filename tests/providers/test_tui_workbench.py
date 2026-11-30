@@ -150,8 +150,9 @@ def _turn(
 
 @pytest.mark.timeout(300 if os.name == "nt" else 120)
 @pytest.mark.skipif(shutil.which("git") is None, reason="requires a host Git executable")
+@pytest.mark.parametrize("replace_attachment", [False, True], ids=["original-attachment", "changed-attachment"])
 def test_file_attachment_changes_and_prior_reply_survive_reopening(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace_attachment: bool,
 ) -> None:
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -160,13 +161,13 @@ def test_file_attachment_changes_and_prior_reply_survive_reopening(
     state = tmp_path / "host"
     state.mkdir(mode=0o700)
     subprocess.run(["git", "init", "--quiet"], cwd=project, check=True)
-    (project / "recipe.txt").write_text("preamble\nTANGERINE-SOURCE\n", encoding="utf-8")
-    (project / "existing.txt").write_text("baseline\n", encoding="utf-8")
+    (project / "recipe.txt").write_bytes(b"preamble\nTANGERINE-SOURCE\n")
+    (project / "existing.txt").write_bytes(b"baseline\n")
     subprocess.run(["git", "add", "."], cwd=project, check=True)
     subprocess.run(["git", "-c", "commit.gpgsign=false", "-c", "user.name=Fixture",
                     "-c", "user.email=fixture@example.invalid", "commit", "-qm", "baseline"],
                    cwd=project, check=True)
-    (project / "existing.txt").write_text("preexisting-dirty-line\n", encoding="utf-8")
+    (project / "existing.txt").write_bytes(b"preexisting-dirty-line\n")
 
     with _workbench(project, state) as (bench, runtime):
         bench.set_trust(True)
@@ -182,17 +183,17 @@ def test_file_attachment_changes_and_prior_reply_survive_reopening(
     with _workbench(project, state) as (bench, runtime):
         bench.select_session(session_id)
         assert bench.diff("turn", first) == historical
+        if replace_attachment:
+            (project / "recipe.txt").write_bytes(b"preamble\nREPLACED-SOURCE\n")
         _, model = _turn(bench, runtime, "Use the release name in the previous reply.",
                          content="kumquat\n", reply="Release name applied.")
         assert any("The release name is kumquat." in prompt for prompt in model.prompts)
-        assert any("TANGERINE-SOURCE" in prompt for prompt in model.prompts)
+        if replace_attachment:
+            assert all("REPLACED-SOURCE" not in prompt for prompt in model.prompts)
+            assert any("referenced version unavailable" in prompt for prompt in model.prompts)
+        else:
+            assert any("TANGERINE-SOURCE" in prompt for prompt in model.prompts)
         assert (project / "result.txt").read_text(encoding="utf-8") == "kumquat\n"
-
-        (project / "recipe.txt").write_text("preamble\nREPLACED-SOURCE\n", encoding="utf-8")
-        _, third = _turn(bench, runtime, "Add the third revision.", content="revision three\n",
-                         reply="Third revision saved.")
-        assert all("REPLACED-SOURCE" not in prompt for prompt in third.prompts)
-        assert any("referenced version unavailable" in prompt for prompt in third.prompts)
         assert bench.diff("turn", first) == historical
 
 

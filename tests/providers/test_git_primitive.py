@@ -2590,7 +2590,7 @@ def test_git_reads_and_patch_artifacts_recover_commit_and_index_lineage(
     _init_repository(root)
     base_oid = _git(root, "rev-parse", "HEAD").strip().decode("ascii")
     secret_path = root / "secret.txt"
-    secret_path.write_text("classified from Git\n", encoding="utf-8")
+    secret_path.write_bytes(b"classified from Git\n")
     runtime = _open_runtime(root)
     try:
         writer = runtime.process.spawn(image="base-agent:v0", goal="label secret bytes")

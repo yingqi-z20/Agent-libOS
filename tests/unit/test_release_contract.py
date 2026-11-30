@@ -2237,7 +2237,7 @@ def test_release_workflow_preserves_and_clean_installs_validated_artifacts() -> 
                     "marker": "platform_linux",
                 },
                 {
-                    "runner": "macos-14",
+                    "runner": "macos-15",
                     "marker": "platform_darwin",
                 },
                 {
@@ -2549,7 +2549,7 @@ def test_release_workflow_preserves_and_clean_installs_validated_artifacts() -> 
     assert mcp_native_job["runs-on"] == "${{ matrix.os }}"
     assert mcp_native_job["strategy"] == {
         "fail-fast": False,
-        "matrix": {"os": ["windows-latest", "macos-14"]},
+        "matrix": {"os": ["windows-latest", "macos-15"]},
     }
     assert mcp_native_job["name"] == "mcp native transport (${{ matrix.os }})"
     native_test = next(
