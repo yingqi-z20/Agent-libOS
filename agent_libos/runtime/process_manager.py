@@ -29,6 +29,7 @@ from agent_libos.models.exceptions import (
     CapabilityDenied,
     NotFound,
     ProcessError,
+    ProcessRevisionConflict,
     ProcessTerminalCleanupRequired,
     ProcessWaitRequired,
     RuntimePublicationPending,
@@ -1208,20 +1209,20 @@ class ProcessManager:
         self._require_signal_applicable(child_proc, sig)
         payload: dict[str, Any] = {}
         reason_handle: ObjectHandle | None = None
-        takeover_scope = self._signal_takeover_scope(
-            child_proc,
-            sig,
-            reason_text=reason,
-            reason_action="process.signal_child.reason" if reason is not None else None,
-            require_host_resume=False,
-        )
         # The labeled reason carrier is part of the signal transition, not a
         # preparatory side effect.  Keep its Object payload, capability, child
         # MemoryView root, process state, event, and audit in one rollback scope.
         with self.memory.ownership_locked(), self.store.transaction(
             include_object_payloads=True
         ):
-            with takeover_scope, trusted_process_control_mutation(
+            child_proc = self._refresh_signal_target(child_proc)
+            with self._signal_takeover_scope(
+                child_proc,
+                sig,
+                reason_text=reason,
+                reason_action="process.signal_child.reason" if reason is not None else None,
+                require_host_resume=False,
+            ), trusted_process_control_mutation(
                 child,
                 allowed_statuses={child_proc.status},
                 reason="process.signal_child changes an authorized child",
@@ -1414,17 +1415,17 @@ class ProcessManager:
         self._require_signal_applicable(proc, sig)
         reason_handle: ObjectHandle | None = None
         reason_text = str(reason) if reason is not None else None
-        takeover_scope = self._signal_takeover_scope(
-            proc,
-            sig,
-            reason_text=reason_text,
-            reason_action="process.signal.reason" if reason is not None else None,
-            require_host_resume=_require_host_resume,
-        )
         with self.memory.ownership_locked(), self.store.transaction(
             include_object_payloads=True
         ):
-            with takeover_scope, trusted_process_control_mutation(
+            proc = self._refresh_signal_target(proc)
+            with self._signal_takeover_scope(
+                proc,
+                sig,
+                reason_text=reason_text,
+                reason_action="process.signal.reason" if reason is not None else None,
+                require_host_resume=_require_host_resume,
+            ), trusted_process_control_mutation(
                 target,
                 allowed_statuses={proc.status},
                 reason="process.signal applies trusted Host control",
@@ -1458,6 +1459,20 @@ class ProcessManager:
             )
         if updated.status in self.TERMINAL_STATUSES:
             self._complete_terminal_signal(updated, actor="runtime", signal=sig)
+
+    def _refresh_signal_target(self, observed: AgentProcess) -> AgentProcess:
+        # Accounting can advance the revision before the signal transaction.
+        # Bind the takeover to its current revision only for the same execution.
+        current = self._get(observed.pid)
+        if (
+            current.state_generation != observed.state_generation
+            or current.execution_generation != observed.execution_generation
+            or current.execution_owner_id != observed.execution_owner_id
+            or current.execution_lease_id != observed.execution_lease_id
+            or current.parent_pid != observed.parent_pid
+        ):
+            raise ProcessRevisionConflict(f"process changed before the signal was applied: {observed.pid}")
+        return current
 
     @staticmethod
     def _signal_takeover_scope(

@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from agent_libos import Runtime
-from agent_libos.models import ChildProcessWait, ProcessStatus, ResourceBudget
+from agent_libos.models import ChildProcessWait, EventType, ProcessStatus, ResourceBudget, ResourceUsage
+from agent_libos.models.exceptions import ProcessRevisionConflict
 
 
 class TestBoundedScheduler:
@@ -88,3 +91,62 @@ class TestBoundedScheduler:
                 assert runtime.process.get(child).status != ProcessStatus.RUNNING
         finally:
             runtime.close()
+
+
+@pytest.mark.parametrize("sender", ["host", "parent"])
+@pytest.mark.parametrize("worker_action", ["charge", "replace_lease"])
+def test_cancellation_uses_latest_revision_of_observed_lease(
+    monkeypatch: pytest.MonkeyPatch, sender: str, worker_action: str
+) -> None:
+    runtime = Runtime.open("local")
+    try:
+        parent = runtime.process.spawn(goal="cancel a running child")
+        child = runtime.process.spawn_child(parent, goal="finish a quantum")
+        lease = runtime.store.claim_execution(child, owner_id="worker")
+        assert lease is not None
+
+        # Place a worker commit between the signal's first read and its transaction.
+        ownership_locked = runtime.memory.ownership_locked
+
+        def finish_worker_step():
+            monkeypatch.setattr(runtime.memory, "ownership_locked", ownership_locked)
+            if worker_action == "charge":
+                runtime.resources.charge(child, ResourceUsage(runtime_seconds=0.25), source="scheduler.quantum")
+            else:
+                assert runtime.store.complete_execution(lease)
+                assert runtime.store.claim_execution(child, owner_id="next-worker") is not None
+            return ownership_locked()
+
+        monkeypatch.setattr(runtime.memory, "ownership_locked", finish_worker_step)
+
+        def cancel() -> None:
+            if sender == "host":
+                runtime.process.cancel(child, "budget exhausted")
+            else:
+                runtime.process.signal_child(parent, child, "cancel", reason="budget exhausted")
+
+        if worker_action == "charge":
+            cancel()
+            process = runtime.process.get(child)
+            assert process.status == ProcessStatus.KILLED
+            assert process.execution_lease_id is None
+            assert process.resource_usage.runtime_seconds == 0.25
+        else:
+            with pytest.raises(ProcessRevisionConflict):
+                cancel()
+            process = runtime.process.get(child)
+            assert process.status == ProcessStatus.RUNNING
+            assert process.execution_owner_id == "next-worker"
+            assert process.execution_lease_id != lease.lease_id
+
+        expected_signals = ["cancel"] if worker_action == "charge" else []
+        assert [
+            event.payload["signal"] for event in runtime.events.list(target=child)
+            if event.type == EventType.PROCESS_SIGNAL
+        ] == expected_signals
+        assert [
+            record.decision["signal"] for record in runtime.audit.trace(target=f"process:{child}")
+            if record.action in {"process.signal", "process.signal_child"}
+        ] == expected_signals
+    finally:
+        runtime.close()
