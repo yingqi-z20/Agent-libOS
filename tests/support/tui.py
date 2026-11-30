@@ -1,8 +1,34 @@
-"""A local workbench controller for Textual interaction tests."""
+"""Fixtures and keyboard helpers for Textual interaction tests."""
+import asyncio
 from copy import deepcopy
 from typing import Any
 
+from textual.message import Message
+from textual.pilot import Pilot
+from textual.widgets import Button
+from textual.worker import Worker
+
 from agent_libos.config import DEFAULT_CONFIG
+
+
+async def press_button_and_wait(pilot: Pilot, button: Button, worker_name: str) -> None:
+    """Press Enter and wait for the worker dispatched by that button."""
+    app = pilot.app
+    started = asyncio.get_running_loop().create_future()
+
+    def observe(message: Message) -> None:
+        if isinstance(message, Worker.StateChanged) and message.worker.name == worker_name and not started.done():
+            started.set_result(message.worker)
+
+    app.message_signal.subscribe(app, observe, immediate=True)
+    try:
+        app.screen.set_focus(button)
+        assert app.focused is button
+        await pilot.press("enter")
+        worker = await asyncio.wait_for(started, timeout=30)
+        await worker.wait()
+    finally:
+        app.message_signal.unsubscribe(app)
 
 
 class WorkbenchFixture:

@@ -244,6 +244,7 @@ def test_keyboard_coding_workflow_reopens_the_reviewed_file(tmp_path: Path) -> N
     from textual import events
     from textual.widgets import Static
     from agent_libos.api.tui.app import Approval, TurnDiff, WorkbenchApp
+    from tests.support.tui import press_button_and_wait
 
     project = tmp_path / "项目"
     project.mkdir()
@@ -278,14 +279,10 @@ def test_keyboard_coding_workflow_reopens_the_reviewed_file(tmp_path: Path) -> N
             await app.workers.wait_for_complete()
             card = app.query_one(Approval)
             approve = next(b for b, decision in card.actions.items() if decision == "approve")
-            approve.focus()
-            await pilot.press("enter")
-            await app.workers.wait_for_complete()
-            assert not app.state["requests"]
+            await press_button_and_wait(pilot, approve, "mutate")
+            assert not app.state["requests"], (card.request["request_id"], app.state["requests"])
             assert any(i["kind"] == "command" and "Python 3." in i["text"] for i in app.state["items"])
-            app.query_one(TurnDiff).focus()
-            await pilot.press("enter")
-            await app.workers.wait_for_complete()
+            await press_button_and_wait(pilot, app.query_one(TurnDiff), "read_diff")
             await pilot.press("down")
             assert app.review.selected.path == "result.txt"
             assert "+verified draft" in app.review.patch.content.plain
@@ -300,9 +297,7 @@ def test_keyboard_coding_workflow_reopens_the_reviewed_file(tmp_path: Path) -> N
         app = WorkbenchApp(bench, language="zh")
         async with app.run_test(size=(80, 24)) as pilot:
             await app.workers.wait_for_complete()
-            app.query_one(TurnDiff).focus()
-            await pilot.press("enter")
-            await app.workers.wait_for_complete()
+            await press_button_and_wait(pilot, app.query_one(TurnDiff), "read_diff")
             await pilot.press("down")
             assert app.screen.has_class("review-only")
             assert app.review.selected.path == "result.txt" and app.review.patch.content.plain == frozen

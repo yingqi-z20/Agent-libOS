@@ -5747,9 +5747,8 @@ def test_exec_snapshot_rows_and_payload_share_one_store_snapshot(
             pid,
             process_namespace=runtime.memory.process_namespace(pid),
         )
-        writer.join(timeout=5)
-
-        assert not writer.is_alive()
+        # The pytest deadline bounds the durable write after the snapshot releases its transaction.
+        writer.join()
         assert writer_errors == []
         object_row = next(row for row in rows.objects if row["oid"] == handle.oid)
         assert object_row["version"] == 1

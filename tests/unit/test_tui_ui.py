@@ -17,7 +17,7 @@ from agent_libos.api.tui.ui_dialogs import HelpScreen, LeaderScreen, Picker
 from agent_libos.api.tui.ui_labels import state_label
 from agent_libos.api.tui.ui_transcript import CommandBlock, TurnFooter
 from agent_libos.config import DEFAULT_CONFIG
-from tests.support.tui import WorkbenchFixture
+from tests.support.tui import WorkbenchFixture, press_button_and_wait
 
 
 def test_poll_timer_uses_host_interval() -> None:
@@ -132,9 +132,7 @@ def test_explicit_project_trust_then_approval_uses_projected_id() -> None:
             }]
             await app.refresh_view()
             button = next(iter(app.query_one(Approval).actions))
-            button.focus()
-            await pilot.press("enter")
-            await app.workers.wait_for_complete()
+            await press_button_and_wait(pilot, button, "mutate")
             assert bench.decisions == [("r@revision2", "reject", "")]
             assert not list(app.query(Approval))
 
