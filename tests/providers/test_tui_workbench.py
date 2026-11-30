@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -225,3 +226,76 @@ def test_direct_command_can_be_reviewed_once_and_replayed_after_restart(tmp_path
         assert sum("command-result-approved" in i["text"] for i in done["items"]) == 1
         assert len(bench.history.commands(session_id)) == 1
         assert not runtime.store.list_llm_calls()
+
+
+@pytest.mark.timeout(300 if os.name == "nt" else 120)
+def test_keyboard_coding_workflow_reopens_the_reviewed_file(tmp_path: Path) -> None:
+    from textual import events
+    from textual.widgets import Static
+    from agent_libos.api.tui.app import Approval, TurnDiff, WorkbenchApp
+
+    project = tmp_path / "项目"
+    project.mkdir()
+    state = tmp_path / "host"
+    state.mkdir(mode=0o700)
+    (project / "资料 清单.txt").write_text("ignored\nTANGERINE-SOURCE\n", encoding="utf-8")
+    reply = "## 已写入\n\n```python\nprint('kumquat')\n```"
+
+    async def edit(bench: Workbench, runtime: Runtime) -> str:
+        model = _EditModel("verified draft\n", reply)
+        runtime.llm.client = model
+        app = WorkbenchApp(bench, language="zh")
+        async with app.run_test(size=(120, 32)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.press("读", "@", "资")
+            await app.workers.wait_for_complete()
+            assert [c.key for c in app.prompt.matches] == ["资料 清单.txt"]
+            await pilot.press("enter")
+            assert app.composer.text == '读@"资料 清单.txt"'
+            app.composer.post_message(events.Paste("#2-2 写入 result.txt"))
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await asyncio.to_thread(_until, bench, lambda s: bool(s["turns"]) and not s["busy"]
+                                    and any(i["text"] == reply for i in s["items"]))
+            await app.refresh_view()
+            assert any("TANGERINE-SOURCE" in p for p in model.prompts)
+            assert any("python\nprint('kumquat')" in getattr(widget.content, "plain", "")
+                       for widget in app.entries.query(Static))
+
+            app.composer.post_message(events.Paste("!python --version"))
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            card = app.query_one(Approval)
+            approve = next(b for b, decision in card.actions.items() if decision == "approve")
+            approve.focus()
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            assert not app.state["requests"]
+            assert any(i["kind"] == "command" and "Python 3." in i["text"] for i in app.state["items"])
+            app.query_one(TurnDiff).focus()
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.press("down")
+            assert app.review.selected.path == "result.txt"
+            assert "+verified draft" in app.review.patch.content.plain
+            return app.review.patch.content.plain
+
+    with _workbench(project, state) as (bench, runtime):
+        bench.set_trust(True)
+        frozen = asyncio.run(edit(bench, runtime))
+    (project / "result.txt").write_text("later version\n", encoding="utf-8")
+
+    async def reopen(bench: Workbench) -> None:
+        app = WorkbenchApp(bench, language="zh")
+        async with app.run_test(size=(80, 24)) as pilot:
+            await app.workers.wait_for_complete()
+            app.query_one(TurnDiff).focus()
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.press("down")
+            assert app.screen.has_class("review-only")
+            assert app.review.selected.path == "result.txt" and app.review.patch.content.plain == frozen
+            assert not app.prompt.sent
+
+    with _workbench(project, state) as (bench, _):
+        asyncio.run(reopen(bench))

@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections import defaultdict, deque
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import locale
@@ -16,49 +17,20 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
-from textual.widgets import Button, Collapsible, Input, Static, TextArea
+from textual.widgets import Button, Collapsible, Input, Static
 
 from agent_libos.models.exceptions import HumanApprovalRequired
 
 from .errors import SubmissionNotStarted
 from .presentation import terminal_text
-from .ui_dialogs import Choice, Picker, ReviewScreen
+from .ui_dialogs import Choice, Picker
+from .ui_markdown import assistant_markdown
+from .ui_prompt import COMMANDS, Composer, PromptBox
+from .ui_review import DiffReview, ReviewDocument
 from .ui_labels import problem_text, state_label
-from .workspace import accepts_mention_after, mention_for_path
 
 if TYPE_CHECKING:
     from .controller import Workbench
-
-
-class Composer(TextArea):
-    class Send(Message):
-        pass
-
-    class Attach(Message):
-        pass
-
-    async def _on_key(self, event: events.Key) -> None:
-        if event.key in {"ctrl+j", "shift+enter", "alt+enter"}:
-            event.prevent_default()
-            event.stop()
-            self.replace("\n", *self.selection, maintain_selection_offset=False)
-        elif event.key == "enter":
-            event.prevent_default()
-            event.stop()
-            self.post_message(self.Send())
-        elif event.character == "@":
-            prefix = self.document.get_text_range((0, 0), self.cursor_location)
-            if accepts_mention_after(prefix):
-                event.prevent_default()
-                event.stop()
-                self.post_message(self.Attach())
-
-    async def _on_paste(self, event: events.Paste) -> None:
-        event.prevent_default()
-        event.stop()
-        text = event.text.replace("\r\n", "\n").replace("\r", "\n")
-        safe_text = "\t".join(terminal_text(part) for part in text.split("\t"))
-        self.replace(safe_text, *self.selection, maintain_selection_offset=False)
 
 
 def conversation_rows(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -211,7 +183,18 @@ class WorkbenchApp(App[None]):
     #history-nav { height: 1; padding: 0 2; }
     #history-nav Button { width: auto; min-width: 9; margin-right: 1; }
     #timeline { height: 1fr; padding: 0 2; }
-    #empty { height: 1fr; content-align: center middle; color: $text-muted; }
+    #input-stack { height: auto; }
+    #welcome { display: none; height: 2; padding: 0 2; text-style: bold; }
+    #chat.home { align: center middle; }
+    #chat.home #timeline { display: none; }
+    #chat.home #welcome { display: block; }
+    #chat.home #input-stack { max-width: 80; }
+    #decision-dock { height: auto; max-height: 32vh; padding: 0 1; }
+    #status-bar { height: auto; padding-right: 1; align-vertical: middle; }
+    #status { max-height: 2; width: 1fr; }
+    #open-models { width: auto; min-width: 8; }
+    .review-only #chat, .review-only #bar { display: none; }
+    .review-only #review { width: 1fr; border: none; }
     .activity { margin: 0; padding: 0 1; border: none; height: auto; }
     .activity CollapsibleTitle { color: $text-muted; padding: 0; }
     .entry, .approval { height: auto; margin: 1 0 0 0; padding: 0 1; }
@@ -223,13 +206,8 @@ class WorkbenchApp(App[None]):
     .actions { height: auto; min-height: 1; }
     #composer { height: 5; margin: 0 1; border: tall $panel; padding: 0 1; }
     #composer:focus { border: tall $accent; }
-    #status, #hint { height: 1; padding: 0 2; color: $text-muted; }
-    #review { width: 45%; border-left: solid $panel; padding: 0 1; }
-    #review-label { width: 1fr; height: 1; text-style: bold; }
-    #review-bar { height: 1; }
-    #refresh-review { min-width: 5; width: auto; }
-    #review-close { min-width: 3; width: 3; }
-    #review-body { height: 1fr; }
+    #status, #hint { height: auto; padding: 0 2; color: $text-muted; }
+    #hint { max-height: 2; }
     """
     def __init__(self, controller: Workbench, language: str | None = None) -> None:
         super().__init__()
@@ -237,7 +215,6 @@ class WorkbenchApp(App[None]):
         self.chinese = (language or locale.getlocale()[0] or "en").lower().startswith("zh")
         self.backend_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="libos-tui")
         self.state: dict[str, Any] = {}
-        self.drafts: dict[str, str] = {}
         self.send_intent: tuple[str, str, str] | None = None
         self.view_lock = asyncio.Lock()
         self.layout_revision = 0
@@ -272,36 +249,38 @@ class WorkbenchApp(App[None]):
                     yield self.newer
                 self.log_view = VerticalScroll(id="timeline")
                 with self.log_view:
-                    self.empty = Static(self.t("What would you like to change?", "你想改点什么？"), id="empty")
-                    yield self.empty
                     self.entries = Vertical(id="entries")
                     yield self.entries
-                    self.approvals = Vertical(id="approvals")
-                    yield self.approvals
-            self.review = Vertical(id="review")
-            with self.review:
-                with Horizontal(id="review-bar"):
-                    self.review_label = Static("", id="review-label", markup=False)
-                    yield self.review_label
-                    self.review_refresh = Button(self.t("Refresh", "刷新"), id="refresh-review", compact=True)
-                    yield self.review_refresh
-                    yield Button("×", id="review-close", compact=True)
-                with VerticalScroll(id="review-body"):
-                    self.patch = Static("", markup=False)
-                    yield self.patch
-        self.status_line = Static("", id="status", markup=False)
-        yield self.status_line
-        self.composer = Composer(id="composer", placeholder=self.t(
-            "Message   ·   @ file   ·   ! command", "输入消息   ·   @ 文件   ·   ! 命令"
-        ))
-        yield self.composer
-        yield Static(self.t(
-            "Enter send   Ctrl+J newline   Ctrl+P commands   Ctrl+O sessions   Ctrl+Q quit",
-            "Enter 发送   Ctrl+J 换行   Ctrl+P 命令   Ctrl+O 会话   Ctrl+Q 退出",
-        ), id="hint")
+                with Vertical(id="input-stack"):
+                    yield Static(self.t("What would you like to change?", "你想改点什么？"), id="welcome")
+                    self.decision_dock = VerticalScroll(id="decision-dock")
+                    with self.decision_dock:
+                        self.approvals = Vertical(id="approvals")
+                        yield self.approvals
+                    with Horizontal(id="status-bar"):
+                        self.status_line = Static("", id="status", markup=False)
+                        yield self.status_line
+                        self.model_button = Button("/models", id="open-models", compact=True)
+                        yield self.model_button
+                    self.prompt = PromptBox(self.t, self.controller.config.gui.tui_input_history_limit,
+                                            self.search_files, self.command, self.show_problem)
+                    self.composer = self.prompt.editor
+                    yield self.prompt
+                    yield Static(self.t(
+                        "Enter send  Ctrl+J newline  Ctrl+P commands  Ctrl+O sessions  Ctrl+Q quit",
+                        "Enter 发送  Ctrl+J 换行  Ctrl+P 命令  Ctrl+O 会话  Ctrl+Q 退出",
+                    ), id="hint")
+            self.review = DiffReview(self.t)
+            yield self.review
+
+    async def search_files(self, query: str) -> list[str]:
+        return await self.call(self.controller.files, query)
 
     def on_mount(self) -> None:
         self.history_nav.display = False
+        self.decision_dock.display = False
+        self.model_button.display = False
+        self.query_one("#chat").add_class("home")
         self.review.display = False
         self.composer.focus()
         self.default_screen_ready = True
@@ -309,6 +288,7 @@ class WorkbenchApp(App[None]):
         self.set_interval(self.controller.config.gui.tui_poll_interval_s, self.poll)
 
     def on_unmount(self) -> None:
+        self.send_intent = None
         self.backend_pool.shutdown(wait=True, cancel_futures=True)
 
     async def call(self, method: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -331,23 +311,25 @@ class WorkbenchApp(App[None]):
             self.poll_error = ""
             old_id = self.state.get("session_id")
             changed = old_id != new_state["session_id"]
-            if changed:
-                if old_id:
-                    self.drafts[old_id] = self.composer.text
-                    self.composer.load_text(self.drafts.get(new_state["session_id"], ""))
+            if changed or (self.state.get("trusted") and not new_state["trusted"]):
                 self.action_close_diff()
-            if self.state.get("trusted") and not new_state["trusted"]:
-                self.action_close_diff()
+            self.prompt.bind_session(new_state["session_id"], new_state["trusted"])
             self.state = new_state
             path = Path(new_state["project"])
             self.project_label.update(terminal_text(path.name or str(path), multiline=False))
             self.project_label.tooltip = Text(terminal_text(str(path), multiline=False))
             self.trust_button.label = self.t("Access", "权限") if new_state["trusted"] else self.t("Trust project", "信任项目")
             trust = self.t("Trusted", "已信任") if new_state["trusted"] else self.t("Untrusted project", "项目未获信任")
-            self.status_line.update("  ·  ".join((
-                trust, terminal_text(new_state["model"], multiline=False),
-                state_label(new_state["status"], self.chinese),
-            )))
+            status = [trust, terminal_text(new_state["model"], multiline=False),
+                      state_label(new_state["status"], self.chinese)]
+            model = next((m for m in new_state["models"] if m["id"] == new_state["model"]), {})
+            env = model.get("missing_env")
+            self.model_button.display = bool(env)
+            if env:
+                status.append(self.t("Missing ", "缺少 ") + terminal_text(env, multiline=False))
+            self.status_line.update("  ·  ".join(status))
+            has_history = new_state.get("has_history", bool(new_state["items"] or new_state["turns"]))
+            self.screen_stack[0].query_one("#chat").set_class(not (has_history or new_state["requests"]), "home")
             has_older, has_newer = new_state.get("has_older", False), new_state.get("has_newer", False)
             self.history_nav.display = has_older or has_newer
             self.older.disabled, self.newer.disabled = not has_older, not has_newer
@@ -360,19 +342,25 @@ class WorkbenchApp(App[None]):
         self.layout_revision += 1
         previous_y = self.log_view.scroll_y
         follow = changed or self.log_view.is_vertical_scroll_end
-        prefix = 0 if changed else self.update_reusable_rows(rows)
-        expanded = set() if changed else {
-            item["id"] for item, widget in zip(self.last_rows, self.row_widgets)
-            if isinstance(widget, Collapsible) and not widget.collapsed
-        }
+        # The compositor's screen coordinates may still describe the frame before
+        # the reader scrolled. Row positions within the transcript are independent of that frame.
+        anchor = None
+        if not follow:
+            top = previous_y - self.entries.virtual_region.y
+            for widget in self.row_widgets:
+                region = widget.virtual_region_with_margin
+                if region.y <= top < region.bottom:
+                    anchor = (widget, widget.virtual_region.y)
+                    break
         if changed or requests != self.last_requests:
             await self.update_approvals(requests, changed)
-        await self.replace_row_tail(rows, prefix, expanded)
-        self.empty.display = not rows and not requests
+        if changed or rows != self.last_rows:
+            await self.update_rows(rows, changed)
         self.last_rows, self.last_requests = rows, requests
-        self.call_after_refresh(self.finish_scroll, self.layout_revision, previous_y, follow)
+        self.call_after_refresh(self.finish_scroll, self.layout_revision, previous_y, follow, anchor)
 
     async def update_approvals(self, requests: list[dict[str, Any]], changed_session: bool) -> None:
+        self.decision_dock.display = bool(requests)
         wanted = {request["id"]: request for request in requests}
         retained = {}
         for widget in list(self.approvals.query(Approval)):
@@ -388,41 +376,52 @@ class WorkbenchApp(App[None]):
         for index, widget in enumerate(ordered):
             self.approvals.move_child(widget, before=index)
 
-    def update_reusable_rows(self, rows: list[dict[str, Any]]) -> int:
-        """Keep matching widgets in place, including any live, expanded activity."""
-        prefix = 0
-        for previous, current, widget in zip(self.last_rows, rows, self.row_widgets):
-            if previous != current:
-                if not (isinstance(widget, Activity) and current["kind"] == "activity"
-                        and previous["id"] == current["id"]):
-                    break
-                widget.update_steps(current["steps"], self.chinese)
-            prefix += 1
-        return prefix
+    @staticmethod
+    def row_keys(rows: list[dict[str, Any]]) -> Iterator[tuple[str, str, str | None]]:
+        seen = set()
+        for row in rows:
+            turn = row.get("turn_id") if row["kind"] == "user" else None
+            yield row["kind"], row["id"], turn if turn not in seen else None
+            seen.add(turn)
 
-    async def replace_row_tail(self, rows: list[dict[str, Any]], prefix: int, expanded: set[str]) -> None:
-        for widget in self.row_widgets[prefix:]:
-            await widget.remove()
-        self.row_widgets = self.row_widgets[:prefix]
-        shown_turns = {row.get("turn_id") for row in rows[:prefix] if row["kind"] == "user"}
-        for item in rows[prefix:]:
-            turn = item.get("turn_id") if item["kind"] == "user" else None
-            widget = self.row(item, turn if turn not in shown_turns else None)
-            shown_turns.add(turn)
-            if isinstance(widget, Collapsible) and item["id"] in expanded:
-                widget.collapsed = False
-            self.row_widgets.append(widget)
-        widgets = self.row_widgets[prefix:]
-        if widgets:
-            await self.entries.mount(*widgets)
+    async def update_rows(self, rows: list[dict[str, Any]], changed_session: bool) -> None:
+        available = defaultdict(deque)
+        if not changed_session:
+            for key, row, widget in zip(self.row_keys(self.last_rows), self.last_rows, self.row_widgets):
+                available[key].append((row, widget))
+        ordered = []
+        for key, item in zip(self.row_keys(rows), rows):
+            previous, widget = available[key].popleft() if available[key] else (None, None)
+            if widget is None or previous != item:
+                if isinstance(widget, Activity):
+                    widget.update_steps(item["steps"], self.chinese)
+                else:
+                    replacement = self.row(item, key[2])
+                    if isinstance(widget, Collapsible) and isinstance(replacement, Collapsible):
+                        replacement.collapsed = widget.collapsed
+                    widget = replacement
+            ordered.append(widget)
+        retained = set(ordered)
+        obsolete = [widget for widget in self.row_widgets if widget not in retained]
+        if obsolete:
+            await self.entries.remove_children(obsolete)
+        new = [widget for widget in ordered if not widget.is_mounted]
+        if new:
+            await self.entries.mount(*new)
+        for index, widget in enumerate(ordered):
+            if self.entries.children[index] is not widget:
+                self.entries.move_child(widget, before=index)
+        self.row_widgets = ordered
 
-    def finish_scroll(self, revision: int, previous_y: float, follow: bool) -> None:
-        # A reader may have scrolled or a newer frame may have arrived while
-        # Textual measured the new rows. Only follow from the original position.
-        if revision != self.layout_revision:
+    def finish_scroll(self, revision: int, previous_y: float, follow: bool,
+                      anchor: tuple[Vertical | Collapsible, int] | None) -> None:
+        # Respect scrolling performed by the reader while Textual measured the new rows.
+        if revision != self.layout_revision or self.log_view.scroll_y != min(previous_y, self.log_view.max_scroll_y):
             return
-        if self.log_view.scroll_y == min(previous_y, self.log_view.max_scroll_y) and follow:
+        if follow:
             self.log_view.scroll_end(animate=False, immediate=True)
+        elif anchor and anchor[0].is_mounted:
+            self.log_view.scroll_relative(y=anchor[0].virtual_region.y - anchor[1], animate=False, immediate=True)
 
     def row(self, item: dict[str, Any], turn_id: str | None = None) -> Vertical | Collapsible:
         kind = item["kind"]
@@ -434,8 +433,13 @@ class WorkbenchApp(App[None]):
             "error": self.t("Error", "错误"), "status": self.t("Status", "状态"),
         }
         heading = labels.get(kind, terminal_text(kind, multiline=False))
-        body_text = state_label(item["text"], self.chinese) if kind == "status" else terminal_text(item["text"])
-        body = Static(body_text, markup=False)
+        if kind == "assistant":
+            content = assistant_markdown(item["text"])
+        elif kind == "status":
+            content = state_label(item["text"], self.chinese)
+        else:
+            content = terminal_text(item["text"])
+        body = Static(content, markup=False)
         if kind == "command":
             if item.get("title"):
                 heading += "   " + state_label(item["title"], self.chinese)
@@ -448,7 +452,7 @@ class WorkbenchApp(App[None]):
 
     def show_problem(self, exc: Exception) -> None:
         if isinstance(exc, HumanApprovalRequired):
-            self.notify(self.t("Review the approval card in the conversation.", "请查看对话中的审批卡。"))
+            self.notify(self.t("Review the approval above the composer.", "请查看输入框上方的审批卡。"))
             self.poll()
         else:
             self.notify(problem_text(exc), severity="error", markup=False)
@@ -465,7 +469,7 @@ class WorkbenchApp(App[None]):
             await self.refresh_view()
             if not self.state or self.composer.text != draft or self.operation_pending:
                 return
-        if text.startswith("/") and text.split(maxsplit=1)[0] != "/restart":
+        if text.startswith("/") and (text == "/restart" or text.split(maxsplit=1)[0] != "/restart"):
             self.command(text)
         else:
             session_id = self.state["session_id"]
@@ -490,6 +494,7 @@ class WorkbenchApp(App[None]):
     async def deliver(self, session: str, original: str, request_id: str) -> None:
         try:
             await self.call(self.controller.submit, original.strip(), request_id=request_id)
+            self.prompt.remember(session, original)
             if session == self.state["session_id"] and self.composer.text == original:
                 self.composer.clear()
             self.send_intent = None
@@ -521,8 +526,9 @@ class WorkbenchApp(App[None]):
         self.pick(self.t("Project permissions", "项目权限"), choices, selected, detail=scope + "\n" + detail)
 
     def pick(self, title: str, choices: list[Choice], callback: Callable[[str | None], Any], **kwargs: Any) -> None:
+        self.prompt.dismiss_choices()
         self.push_screen(Picker(title, choices, placeholder=self.t("Filter…", "搜索…"),
-                                on_approval=self.show_problem, **kwargs), callback)
+                                **kwargs), callback)
 
     @work
     async def mutate(self, method: Callable[..., Any], *args: Any, after: Callable[[], Any] | None = None) -> None:
@@ -544,38 +550,10 @@ class WorkbenchApp(App[None]):
     def decide(self, event: Approval.Decision) -> None:
         self.mutate(self.controller.respond, event.request_id, event.choice, event.answer)
 
-    @on(Composer.Attach)
-    def file_picker(self) -> None:
-        if self.state and not self.operation_pending:
-            self.ensure_trust(self.open_files)
-
-    def open_files(self) -> None:
-        async def search(query: str) -> list[Choice]:
-            paths = await self.call(self.controller.files, query)
-            return [Choice(p, p) for p in paths]
-
-        def selected(path: str | None) -> None:
-            try:
-                mention = mention_for_path(path) if path else "@"
-            except Exception as exc:
-                self.show_problem(exc)
-                return
-            self.composer.replace(mention, *self.composer.selection, maintain_selection_offset=False)
-            self.composer.focus()
-        self.pick(self.t("Attach file", "引用文件"), [], selected, search=search)
-
     def action_commands(self) -> None:
         if len(self.screen_stack) > 1 or not self.state:
             return
-        descriptions = [
-            ("/new", "New session", "新建会话"), ("/sessions", "Switch session", "切换会话"),
-            ("/models", "Choose model", "选择模型"), ("/diff", "Review changes", "审阅改动"),
-            ("/permissions", "Project permissions", "项目权限"), ("/stop", "Stop current turn", "停止本轮"),
-            ("/retry", "Retry interrupted model request", "重试中断的模型请求"),
-            ("/restart", "Restart with a new task", "用新任务重启进程"), ("/quit", "Quit", "退出"),
-        ]
-        choices = [Choice(cmd, f"{cmd}   {self.t(en, zh)}") for cmd, en, zh in descriptions]
-        self.pick(self.t("Commands", "命令"), choices, lambda cmd: self.command(cmd) if cmd else None)
+        self.pick(self.t("Commands", "命令"), self.prompt.commands, lambda cmd: self.command(cmd) if cmd else None)
 
     def action_sessions(self) -> None:
         if len(self.screen_stack) > 1 or not self.state:
@@ -587,6 +565,7 @@ class WorkbenchApp(App[None]):
         self.pick(self.t("Sessions", "会话"), [],
                   lambda key: self.mutate(self.controller.select_session, key) if key else None, load=load)
 
+    @on(Button.Pressed, "#open-models")
     def models(self) -> None:
         choices = []
         for model in self.state["models"]:
@@ -605,7 +584,7 @@ class WorkbenchApp(App[None]):
             self.composer.move_cursor(self.composer.document.end)
             self.composer.focus()
             return
-        if name not in {"/new", "/sessions", "/models", "/diff", "/permissions", "/stop", "/retry", "/quit", "/help", "/"}:
+        if name not in COMMANDS and name != "/":
             self.notify(self.t("Unknown command. Press Ctrl+P for commands.", "未知命令。按 Ctrl+P 查看命令。"))
             return
         if self.composer.text.strip() == text:
@@ -658,44 +637,38 @@ class WorkbenchApp(App[None]):
         try:
             data = await self.call(self.controller.diff, scope, turn)
         except Exception as exc:
-            self.show_problem(exc)
+            if serial == self.review_epoch:
+                self.action_close_diff()
+                self.show_problem(exc)
             return
         if serial != self.review_epoch or not self.state["trusted"]:
             return
-        title = self.t("Workspace changes", "工作区改动") if is_worktree else self.t("Changes during turn", "本轮期间的变化")
-        patch = Text()
-        for line in terminal_text(data).splitlines(keepends=True):
-            style = ""
-            if line.startswith("+"):
-                style = "green"
-            elif line.startswith("-"):
-                style = "red"
-            elif line.startswith("@@"):
-                style = "cyan"
-            patch.append(line, style)
-        if self.size.width < 100:
-            self.push_screen(ReviewScreen(f"{title}   ·   Esc", patch))
-        else:
-            self.review_label.update(title)
-            self.review_refresh.display = is_worktree
-            self.patch.update(patch)
-            self.review.display = True
-            self.open_review = (scope, turn)
+        scope_key = (scope, turn)
+        self.review.show_document(ReviewDocument.parse(data, is_worktree), workspace=is_worktree,
+                                  keep_selection=self.open_review == scope_key)
+        self.open_review = scope_key
+        self.review.display = True
+        self.prompt.dismiss_choices()
+        self.set_review_layout(self.size.width)
+        self.review.choices.focus()
+
+    def set_review_layout(self, width: int) -> None:
+        self.screen_stack[0].set_class(self.open_review is not None and width < 100, "review-only")
 
     def on_resize(self, event: events.Resize) -> None:
-        if self.default_screen_ready and self.open_review and event.size.width < 100:
-            self.open_review = None
-            self.review.display = False
-            self.push_screen(ReviewScreen(f"{self.review_label.content}   ·   Esc", self.patch.content))
+        if self.default_screen_ready:
+            self.set_review_layout(event.size.width)
 
     def action_close_diff(self) -> None:
         self.review_epoch += 1
+        was_open = self.open_review is not None
         self.open_review = None
         if self.default_screen_ready:
             self.review.display = False
-            self.patch.update("")
-            if isinstance(self.screen, ReviewScreen):
-                self.screen.dismiss(None)
+            self.review.clear_document()
+            self.set_review_layout(self.size.width)
+            if was_open and len(self.screen_stack) == 1:
+                self.composer.focus()
 
     @on(Button.Pressed, "#older")
     @on(Button.Pressed, "#newer")

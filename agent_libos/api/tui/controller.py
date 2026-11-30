@@ -1002,7 +1002,7 @@ class Workbench:
             return {
                 "project": str(self.history.workspace), "trusted": trusted,
                 "session_id": session.id, "model": session.profile_id, "models": models,
-                "status": status, "has_older": page.has_older,
+                "status": status, "has_history": bool(page.entries), "has_older": page.has_older,
                 "has_newer": bool(self._page_cursors.get(session.id)),
                 "busy": bool(last and last.id in self._scheduled),
                 "items": items,

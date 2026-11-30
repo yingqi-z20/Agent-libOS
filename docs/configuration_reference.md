@@ -123,6 +123,7 @@ PY
 | `gui.agent_rating_comment_max_chars` | `int` | `2000` | characters |
 | `gui.tui_poll_interval_s` | `StrictFloat` | `0.65` | seconds |
 | `gui.tui_history_page_size` | `StrictInt` | `8` | — |
+| `gui.tui_input_history_limit` | `StrictInt` | `50` | — |
 
 ## `capability`
 

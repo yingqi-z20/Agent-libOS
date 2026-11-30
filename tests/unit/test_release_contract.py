@@ -2733,6 +2733,8 @@ def test_release_workflow_preserves_and_clean_installs_validated_artifacts() -> 
         for entrypoint in EXPECTED_CONSOLE_SCRIPTS:
             assert f'/{entrypoint}" --help' in command
     sdist_step = str(sdist_install_step["run"])
+    assert ('"$GITHUB_WORKSPACE/scripts/smoke_tui_terminal.py" '
+            '"$GITHUB_WORKSPACE/.release-venv/bin/agent-libos"') in str(wheel_install_step["run"])
     install_index = sdist_step.index(
         "uv pip install --python .release-sdist-venv/bin/python"
     )

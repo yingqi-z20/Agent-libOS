@@ -250,6 +250,29 @@ def test_public_card_encodes_untrusted_fields_and_uses_canonical_preview() -> No
     assert "shell.run" in scoped and "fake" not in scoped and "hidden" not in scoped
 
 
+def test_assistant_markdown_decodes_only_to_inert_terminal_text() -> None:
+    from io import StringIO
+    from rich.console import Console
+    from agent_libos.api.tui.ui_markdown import assistant_markdown
+
+    source = ("# Status\n\n1. **Done** and `value` · &#x202e;\n"
+              "2. [guide](https://example.invalid/doc) ![screen](file:///private/image.png)\n\n"
+              "```python\nprint('[link=unused]literal[/link]')\n```\n\n"
+              "Control \x1b[31m")
+    result = assistant_markdown(source)
+    assert "1. Done and value" in result.plain
+    assert "guide (https://example.invalid/doc)" in result.plain
+    assert "private/image.png" in result.plain
+    assert r"\u202e" in result.plain and "\u202e" not in result.plain
+    assert r"\x1b[31m" in result.plain and "[link=unused]literal[/link]" in result.plain
+    assert "python\nprint" in result.plain
+    buffer = StringIO()
+    Console(file=buffer, force_terminal=True, color_system="standard").print(result)
+    assert "\x1b]" not in buffer.getvalue()
+    code = result.plain.index("print")
+    assert any(code <= span.start < span.end <= len(result) for span in result.spans)
+
+
 def test_tool_card_snapshot_requires_publication_and_rechecks_current_sink():
     with workspace_runtime() as (runtime, _):
         pid = runtime.process.spawn(goal="inspect a tool result")

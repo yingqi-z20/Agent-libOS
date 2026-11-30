@@ -435,6 +435,7 @@ class GuiDefaults:
     agent_rating_comment_max_chars: int = 2_000
     tui_poll_interval_s: StrictFloat = 0.65
     tui_history_page_size: StrictInt = 8
+    tui_input_history_limit: StrictInt = 50
 
 
 @dataclass(frozen=True, config=_PYDANTIC_CONFIG)
@@ -1718,6 +1719,7 @@ def _validate_gui_config(gui: GuiDefaults) -> None:
         "agent_rating_comment_max_chars",
         "tui_poll_interval_s",
         "tui_history_page_size",
+        "tui_input_history_limit",
     ):
         _positive(f"gui.{name}", getattr(gui, name))
     _nonnegative("gui.scheduler_shutdown_join_timeout_s", gui.scheduler_shutdown_join_timeout_s)

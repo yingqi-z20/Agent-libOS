@@ -87,16 +87,20 @@ agent-libos --db local tui ~/code/my-project
 The first form uses a project-specific private Runtime store with the default
 Host configuration. The second opens an in-memory Runtime and session index.
 Global options such as `--config` and `--db` go before `tui`. Configure
-credentials in the Host environment; `/models` lists profiles and identifies
-missing credential variables. Opening the workbench, browsing files, viewing
-diffs, and running a manual command do not require a model call.
+credentials in the Host environment. An empty session opens at the composer
+with the project, trust state and selected model in view. If a credential is
+missing, the status line names its environment variable. Open `/models` to
+select another configured profile. You can browse files, review diffs and run
+manual commands under the project's permissions without a model call.
 
 | Action | In the workbench |
 | --- | --- |
 | Send or edit a multiline request | Enter sends. Ctrl+J inserts a newline. |
-| Include part of a file | Type `@` to search, or enter `@src/parser.py#10-24`. Use `\@` for a literal at sign. Inline code and fenced code blocks are also treated as literal text. |
+| Find a command | Type `/` at the start of the input and continue typing to filter. ↑ and ↓ select, Tab fills in the name, Enter runs the selection and Esc keeps the draft. `/restart` leaves room for the new task. |
+| Include part of a file | Type `@` in prose to search. Enter or Tab inserts the selected path. Append a range such as `#10-24`, then press Enter to send. Selecting a filename with spaces inserts the required quotes. Use `\@` for a literal at sign. Email addresses, inline code and fenced code stay literal. Pasting text keeps the composer in edit mode. |
+| Recall a sent input | With the cursor on the first or last displayed line, ↑ and ↓ browse this session's recent inputs. Moving past the newest restores your draft. Drafts and the last 50 confirmed inputs per session are held in memory until exit. Set `gui.tui_input_history_limit` to change the limit. |
 | Run a command | Enter `!git status` or another command allowed by the Host's shell policy. Arguments support quoting. |
-| Review changes | Open `/diff` for staged, unstaged, and untracked changes, or select a turn to see the change over its execution interval. Concurrent edits can appear in that interval. |
+| Review changes | Open `/diff` for the workspace, or select **Turn diff** on a message. Use ↑ and ↓ in the file list to preview a file, Enter to scroll its patch, Shift+Tab to return to the list, and Esc to close. **Full patch** includes all available sections and any truncation notices. Untracked entries in the workspace review show their recorded paths. |
 | Inspect an edit or test | Expand the tool steps in the conversation. Each edit has a local diff. A completed command shows its working directory, argument list, exit code, and bounded output. |
 | Switch conversation | Ctrl+O opens saved sessions. `/new` starts another one. |
 | Steer or stop work | Send a message to supplement an active turn. `/stop` stops the selected turn. |
@@ -105,14 +109,21 @@ diffs, and running a manual command do not require a model call.
 | Change project trust | Use `/permissions` to inspect or revoke authorization. |
 | Find commands or exit | Ctrl+P opens the command palette. Ctrl+Q closes the workbench. |
 
+Agent replies render headings, lists, inline code and highlighted code blocks.
+Approval cards sit above the composer while you scroll the conversation. Use
+Tab or Shift+Tab to focus a card, review its operation and target, then press
+Enter on the intended decision. The review panel opens beside the conversation
+at 100 columns or more and fills smaller terminals. Resizing preserves the
+selected file. A turn's patch covers its execution interval, including
+concurrent edits made during that time.
+
 Trust applies to the displayed project directory. It grants workspace reads
 and writes and local Git inspection. Deletion and shell execution use separate
 Runtime policies. In a `!` command, quote filenames containing spaces, for
 example `!python "scripts/check files.py"`. Paths can contain backslashes.
 The workbench passes the argument list to the program directly. Pipes,
 redirection, and shell expansion require a different command.
-Review the operation and target on a Human request before
-answering it. The project index links each conversation to its turns and
+The project index links each conversation to its turns and
 processes. The default file-backed store and project index live under
 `~/.agent-libos/tui/`, outside the project's working tree. Reopening the same
 directory restores the last selected session. Ctrl+O opens another session.
