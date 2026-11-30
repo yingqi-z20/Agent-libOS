@@ -124,6 +124,7 @@ PY
 | `gui.tui_poll_interval_s` | `StrictFloat` | `0.65` | seconds |
 | `gui.tui_history_page_size` | `StrictInt` | `8` | — |
 | `gui.tui_input_history_limit` | `StrictInt` | `50` | — |
+| `gui.tui_theme` | `str` | `"textual-dark"` | — |
 
 ## `capability`
 

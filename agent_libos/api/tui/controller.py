@@ -18,7 +18,7 @@ from agent_libos.api.interactive_coding import (
     MODEL_RETRY_NOTICE, can_retry_model, cancel_coding_tree, coding_process_tree, retry_model, stage_coding_restart,
 )
 from agent_libos.llm.interactive import budget_stopped, budget_summary, interactive_coding, waiting_for_input
-from agent_libos.config.defaults import is_coding_image
+from agent_libos.config.defaults import TUI_THEME_PATTERN, is_coding_image
 from agent_libos.models import (
     DataFlowContext, DataFlowOutcome, DataSink, ProcessMessage, ProcessMessageKind,
     ProcessMessageStatus, ProcessStatus,
@@ -80,7 +80,7 @@ class Workbench:
         self.presentation = TuiPresentation(runtime)
         self.operations = ProjectOperations(runtime, history, self.presentation)
         self._guard = threading.RLock()
-        self._page_cursors: dict[str, list[tuple[str, str]]] = {}
+        self._page_cursors: dict[str, list[tuple[str, str] | None]] = {}
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tui-turn")
         self._closing = False
         self._scheduled: set[str] = set()
@@ -215,9 +215,11 @@ class Workbench:
         if not self.operations.trusted:
             raise CapabilityDenied("Trust this project in /permissions first")
 
-    def _current_turn(self, session_id: str) -> Turn | None:
+    def _current_turn(self, session_id: str, *, expected_turn_id: str | None = None) -> Turn | None:
         turn = self.history.boundary_turn(session_id, latest=True, skip_not_started=True)
         if turn is None or not turn.pid or turn.status in _FINISHED:
+            return None
+        if expected_turn_id is not None and turn.id != expected_turn_id:
             return None
         self._finish_turn(turn)
         return None if self.history.get_turn(turn.id).status in _FINISHED else turn
@@ -667,9 +669,9 @@ class Workbench:
         self.history.seal_turn(turn.id, status, refs)
         self._baseline.pop(turn.id, None)
 
-    def stop(self) -> None:
+    def stop(self, expected_turn_id: str | None = None) -> None:
         with self._guard:
-            current = self._current_turn(self._session.id)
+            current = self._current_turn(self._session.id, expected_turn_id=expected_turn_id)
             if current and current.pid:
                 cancel_coding_tree(self._processes, current.pid, "Stopped from terminal workbench")
                 self._finish_turn(current)
@@ -899,42 +901,81 @@ class Workbench:
             status = budget_summary(p)
         item(f"state:{turn.id}", "status", f"Turn {number} · {status}", refs.get("sealed_at", [p.updated_at])[0])
 
-    def session_choices(self) -> list[dict[str, str]]:
+    def _title(self, session_id: str) -> str | None:
+        """The first line of a session's first input, when the terminal Sink may show it."""
+        first = self.history.boundary_turn(session_id, latest=False)
+        if not first or not first.pid or first.status in _UNAVAILABLE:
+            return None
+        messages = self._inputs(first)
+        human = self.config.runtime.default_human
+        sink = DataSink(f"human:{human}:tui", trust_identity=f"human:{human}:{self.config.runtime.terminal_channel}")
+        if not messages or self._classify(sink=sink, context=user_flow(messages[0])) != DataFlowOutcome.ALLOW:
+            return None
+        lines = self._display_input(messages[0]).splitlines()
+        return lines[0][:self.config.tools.message_subject_max_chars] if lines and lines[0] else None
+
+    def _usage(self, turn: Turn | None) -> dict[str, int] | None:
+        """Model use by the process tree serving the latest turn, which follow-up turns share."""
+        if not turn or not turn.pid or turn.status in _UNAVAILABLE:
+            return None
+        try:
+            # The runtime charges descendant usage to each ancestor, including this root.
+            usage = self._processes.get(turn.pid).resource_usage
+        except NotFound:
+            return None
+        return {"calls": usage.llm_calls, "tokens": usage.llm_total_tokens}
+
+    def set_theme(self, theme: str) -> None:
+        """Remember a display theme for this project; the name is never interpreted as a path."""
+        if not isinstance(theme, str) or not TUI_THEME_PATTERN.fullmatch(theme):
+            raise WorkbenchInputError("Unknown theme")
+        with self._guard:
+            self.history.set_theme(theme)
+
+    def session_choices(self) -> list[dict[str, Any]]:
         """Only opening the picker projects titles belonging to other sessions."""
         with self._guard:
             trusted = self.operations.trusted
-            human = self.config.runtime.default_human
-            sink = DataSink(f"human:{human}:tui", trust_identity=f"human:{human}:{self.config.runtime.terminal_channel}")
             sessions = []
             for session in self.history.sessions():
-                title = session.created_at[:16].replace("T", " ")
-                first = self.history.boundary_turn(session.id, latest=False) if trusted else None
-                if first and first.pid and first.status not in _UNAVAILABLE:
-                    messages = self._inputs(first)
-                    if messages and self._classify(sink=sink, context=user_flow(messages[0])) == DataFlowOutcome.ALLOW:
-                        lines = self._display_input(messages[0]).splitlines()
-                        if lines and lines[0]:
-                            title = lines[0][:self.config.tools.message_subject_max_chars]
-                sessions.append({"id": session.id, "title": title})
+                title = (self._title(session.id) if trusted else None) or session.created_at[:16].replace("T", " ")
+                sessions.append({"id": session.id, "title": title, "created_at": session.created_at,
+                                 "current": session.id == self._session.id})
             return sessions
 
     def _page(self) -> HistoryPage:
         cursors = self._page_cursors.get(self._session.id)
-        return self.history.page(self._session.id, self.config.gui.tui_history_page_size, cursors[-1] if cursors else None)
+        return self.history.page(self._session.id, self.config.gui.tui_history_page_size,
+                                 cursors[-1] if cursors else None)
 
     def page_history(self, direction: str) -> None:
         with self._guard:
-            cursors = self._page_cursors.setdefault(self._session.id, [])
-            if direction == "newer":
-                if cursors:
+            session_id = self._session.id
+            size = self.config.gui.tui_history_page_size
+            # None denotes the live tail, including when retracing a visit to older pages.
+            cursors = self._page_cursors.get(session_id, [None])
+            if direction == "latest":
+                cursors = [None]
+            elif direction == "first":
+                cursors = [self.history.page_end(session_id, size)]
+            elif direction == "newer":
+                if len(cursors) > 1:
                     cursors.pop()
+                elif cursors[-1] is not None:
+                    # A direct jump to the start has no newer pages to retrace.
+                    cursors = [self.history.page_end(session_id, size, cursors[-1])]
             elif direction == "older":
                 page = self._page()
-                if page.has_older:
-                    first = page.entries[0]
-                    cursors.append((first.created_at, first.id))
+                if not page.has_older:
+                    return
+                first = page.entries[0]
+                cursors.append((first.created_at, first.id))
             else:
                 raise WorkbenchInputError("Unknown transcript page direction")
+            if cursors[-1] is None:
+                self._page_cursors.pop(session_id, None)
+            else:
+                self._page_cursors[session_id] = cursors
 
     def _pending_page_cards(self, last: Turn | None, visible_turns: list[Turn]) -> Iterator[dict[str, Any]]:
         session_id = self._session.id
@@ -974,6 +1015,23 @@ class Workbench:
         unique_cards = {card["id"]: card for card in cards}
         return [row for _, row in sorted(dated, key=lambda pair: pair[0])], list(unique_cards.values())
 
+    def _status(self, last: Turn | None, trusted: bool) -> str:
+        """The latest turn's state, with the action that resolves an interruption."""
+        if not last:
+            return "ready"
+        if not last.pid or last.status in _UNAVAILABLE:
+            return last.status
+        process = self._processes.get(last.pid)
+        if last.status not in _FINISHED:
+            if trusted and self._can_retry_model(process):
+                return MODEL_RETRY_NOTICE
+            return self._notes.get(last.id, process.status.value)
+        if budget_stopped(process):
+            return budget_summary(process)
+        if last.status == _AWAITING and not self._parked_pid(last):
+            return "Input wait changed · /restart <new task>"
+        return last.status
+
     def snapshot(self) -> dict[str, Any]:
         with self._guard:
             trusted = self.operations.trusted
@@ -988,25 +1046,22 @@ class Workbench:
                  "missing_env": profile.api_key_env if not os.environ.get(profile.api_key_env, "").strip() else None}
                 for key, profile in sorted(self.config.llm.profiles.items())
             ]
-            status = last.status if last else "ready"
-            if last and last.pid and last.status not in _UNAVAILABLE:
-                process = self._processes.get(last.pid)
-                if last.status not in _FINISHED:
-                    status = self._notes.get(last.id, process.status.value)
-                    if trusted and self._can_retry_model(process):
-                        status = MODEL_RETRY_NOTICE
-                elif budget_stopped(process):
-                    status = budget_summary(process)
-                elif last.status == _AWAITING and not self._parked_pid(last):
-                    status = "Input wait changed · /restart <new task>"
+            status = self._status(last, trusted)
+            started = last
+            if last and last.status == "not_started":
+                started = self.history.boundary_turn(session.id, latest=True, skip_not_started=True)
+            active_id = started.id if started and started.pid and started.status not in _FINISHED else None
             return {
                 "project": str(self.history.workspace), "trusted": trusted,
                 "session_id": session.id, "model": session.profile_id, "models": models,
                 "status": status, "has_history": bool(page.entries), "has_older": page.has_older,
-                "has_newer": bool(self._page_cursors.get(session.id)),
-                "busy": bool(last and last.id in self._scheduled),
+                "has_newer": session.id in self._page_cursors,
+                "active_turn_id": active_id, "busy": active_id is not None and active_id in self._scheduled,
                 "items": items,
                 "requests": cards,
                 "turns": [{"id": turn.id, "title": f"Turn {i} · {turn.status}"}
                           for i, turn in enumerate(turns, page.preceding_turns + 1)],
+                "title": self._title(session.id) if trusted else None,
+                "usage": self._usage(last) if trusted else None,
+                "theme": self.history.theme,
             }

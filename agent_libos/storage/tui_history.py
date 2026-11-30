@@ -135,6 +135,16 @@ class TerminalSessionStore:
                 raise ValidationError("TUI workspace identity changed; reopen the project")
             self._sql.execute("INSERT OR REPLACE INTO settings VALUES ('trusted', ?)", ("1" if trusted else "0",))
 
+    @property
+    def theme(self) -> str | None:
+        with self._lock:
+            row = self._sql.execute("SELECT value FROM settings WHERE key='theme'").fetchone()
+            return row[0] if row else None
+
+    def set_theme(self, theme: str) -> None:
+        with self._lock, self._sql:
+            self._sql.execute("INSERT OR REPLACE INTO settings VALUES ('theme', ?)", (theme,))
+
     def new_session(self, profile_id: str) -> Session:
         record = Session(new_id("session"), profile_id, utc_now())
         with self._lock, self._sql:
@@ -279,6 +289,31 @@ class TerminalSessionStore:
                     (session_id, page[0].created_at, page[0].id),
                 ).fetchone()
             return HistoryPage(page, preceding, len(entries) > limit)
+
+    def page_end(self, session_id: str, limit: int, start: tuple[str, str] | None = None) -> tuple[str, str] | None:
+        """Find the exclusive end key of the first page, or of a page starting at a known key."""
+        if limit <= 0:
+            raise ValueError("TUI history page size must be positive")
+        where = "WHERE session_id=?"
+        params = (session_id,)
+        with self._lock:
+            if start is None:
+                # Pages are aligned to the live end. Only the oldest page can be short.
+                total, = self._sql.execute(
+                    "SELECT (SELECT count(*) FROM turns WHERE session_id=?)"
+                    " + (SELECT count(*) FROM commands WHERE session_id=?)", (session_id, session_id),
+                ).fetchone()
+                if total <= limit:
+                    return None
+                offset = total % limit or limit
+            else:
+                where += " AND (created_at,id) >= (?,?)"
+                params += start
+                offset = limit
+            return self._sql.execute(
+                f"SELECT created_at,id FROM turns {where} UNION ALL SELECT created_at,id FROM commands {where}"
+                " ORDER BY created_at,id LIMIT 1 OFFSET ?", (*params, *params, offset),
+            ).fetchone()
 
     def pending_commands(self, session_id: str) -> list[Command]:
         with self._lock:

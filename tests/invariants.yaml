@@ -54,6 +54,7 @@
       "node_ids": [
         "tests/runtime/test_interactive_coding.py::test_only_delivered_output_followed_by_exact_human_wait_seals_a_turn",
         "tests/providers/test_interactive_coding_entrypoints.py::test_cli_stop_and_restart_freeze_edit_and_command_receipts",
+        "tests/runtime/test_tui_controller.py::test_stale_stop_never_cancels_another_session_or_turn",
         "tests/providers/test_interactive_coding_entrypoints.py::test_cli_restart_rolls_back_unpublished_successor_if_old_tree_cannot_stop",
         "tests/providers/test_interactive_coding_entrypoints.py::test_cli_restart_preparation_failure_preserves_old_tree",
         "tests/runtime/test_interactive_coding.py::test_external_wake_is_reported_before_explicit_restart",
@@ -5821,6 +5822,8 @@
         "tests/security/test_human_terminal_safe_encoding.py::test_external_preview_and_host_evidence_use_the_same_safe_encoding",
         "tests/security/test_tui_presentation.py::test_public_card_encodes_untrusted_fields_and_uses_canonical_preview",
         "tests/security/test_tui_presentation.py::test_assistant_markdown_decodes_only_to_inert_terminal_text",
+        "tests/security/test_tui_presentation.py::test_assistant_markdown_code_panels_and_quotes_stay_inert",
+        "tests/security/test_tui_tool_labels.py::test_git_tool_names_stay_single_line_in_activity_transcript",
         "tests/security/test_human_terminal_safe_encoding.py::test_git_reference_terminal_rows_are_role_bound_and_do_not_echo_secret_refs",
         "tests/security/test_human_terminal_safe_encoding.py::test_every_unicode_format_control_is_encoded",
         "tests/providers/test_semantic_privacy.py::test_low_sensitivity_filesystem_approval_identity_remains_human_readable",

@@ -40,10 +40,49 @@ def _inline(tokens: list[Token]) -> Text:
     return text
 
 
-def assistant_markdown(source: str) -> Text:
+def _code_block(code: str, language: str, background: str | None) -> Text:
+    """Highlight a fence without changing its contents or physical line widths."""
+    if language:
+        body = Syntax(code, language, theme="ansi_dark", word_wrap=True).highlight(code)
+    else:
+        body = Text(code)
+    if background and background != "transparent":
+        body.stylize(f"on {background}")
+    return body
+
+
+def _quote(output: Text, start: int) -> None:
+    """Prefix every line of a finished blockquote with a muted bar, keeping its trailing breaks."""
+    if start == len(output):
+        output.append("▎", style="dim")
+        output.append("\n\n")
+        return
+    segment = output[start:]
+    trailing = len(segment.plain) - len(segment.plain.rstrip("\n"))
+    output.right_crop(len(output) - start)
+    for index, line in enumerate(segment[:len(segment) - trailing].split("\n", allow_blank=True)):
+        if index:
+            output.append("\n")
+        output.append("▎ ", style="dim")
+        line.stylize("italic")
+        output.append_text(line)
+    output.append("\n" * trailing)
+
+
+def _fence(output: Text, token: Token, background: str | None) -> None:
+    code = terminal_text(token.content)
+    language = token.info.split(maxsplit=1)[0] if token.info.strip() else ""
+    if language:
+        output.append(terminal_text(language, multiline=False) + "\n", style="dim")
+    output.append_text(_code_block(code, language, background))
+    output.append("\n")
+
+
+def assistant_markdown(source: str, *, code_background: str | None = None) -> Text:
     blocks = _MARKDOWN.parse(terminal_text(source))
     output = Text()
     lists: list[int | None] = []
+    quotes: list[int] = []
     for token in blocks:
         kind = token.type
         if kind in {"ordered_list_open", "bullet_list_open"}:
@@ -65,15 +104,12 @@ def assistant_markdown(source: str) -> Text:
             output.append("\n\n")
         elif kind == "paragraph_close":
             output.append("\n" if lists else "\n\n")
+        elif kind == "blockquote_open":
+            quotes.append(len(output))
+        elif kind == "blockquote_close":
+            _quote(output, quotes.pop())
         elif kind in {"fence", "code_block"}:
-            code = terminal_text(token.content)
-            language = token.info.split(maxsplit=1)[0] if token.info.strip() else ""
-            if language:
-                output.append(terminal_text(language, multiline=False) + "\n", style="dim")
-                output.append_text(Syntax(code, language, theme="ansi_dark", word_wrap=True).highlight(code))
-            else:
-                output.append(code)
-            output.append("\n")
+            _fence(output, token, code_background)
         elif kind == "hr":
             output.append("───\n")
     output.rstrip_end(len(output.plain.rstrip("\n")))

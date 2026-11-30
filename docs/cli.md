@@ -95,24 +95,29 @@ manual commands under the project's permissions without a model call.
 
 | Action | In the workbench |
 | --- | --- |
-| Send or edit a multiline request | Enter sends. Ctrl+J inserts a newline. |
+| Send or edit a multiline request | Enter sends. Ctrl+J or Shift+Enter inserts a newline. Ctrl+C clears the input. |
 | Find a command | Type `/` at the start of the input and continue typing to filter. ↑ and ↓ select, Tab fills in the name, Enter runs the selection and Esc keeps the draft. `/restart` leaves room for the new task. |
 | Include part of a file | Type `@` in prose to search. Enter or Tab inserts the selected path. Append a range such as `#10-24`, then press Enter to send. Selecting a filename with spaces inserts the required quotes. Use `\@` for a literal at sign. Email addresses, inline code and fenced code stay literal. Pasting text keeps the composer in edit mode. |
 | Recall a sent input | With the cursor on the first or last displayed line, ↑ and ↓ browse this session's recent inputs. Moving past the newest restores your draft. Drafts and the last 50 confirmed inputs per session are held in memory until exit. Set `gui.tui_input_history_limit` to change the limit. |
 | Run a command | Enter `!git status` or another command allowed by the Host's shell policy. Arguments support quoting. |
 | Review changes | Open `/diff` for the workspace, or select **Turn diff** on a message. Use ↑ and ↓ in the file list to preview a file, Enter to scroll its patch, Shift+Tab to return to the list, and Esc to close. **Full patch** includes all available sections and any truncation notices. Untracked entries in the workspace review show their recorded paths. |
 | Inspect an edit or test | Expand the tool steps in the conversation. Each edit has a local diff. A completed command shows its working directory, argument list, exit code, and bounded output. |
-| Switch conversation | Ctrl+O opens saved sessions. `/new` starts another one. |
-| Steer or stop work | Send a message to supplement an active turn. `/stop` stops the selected turn. |
+| Switch conversation | Ctrl+O opens saved sessions grouped by day, starting at the current one. `/new` starts another one. |
+| Steer or stop work | Send a message to supplement an active turn. Press Esc twice within five seconds, or enter `/stop`, to stop the running turn. |
+| Scroll the conversation | PageUp and PageDown scroll half a page while you type. Ctrl+Home and Ctrl+End jump to the first and latest messages across history pages. **Jump to latest** also returns you from an older page. |
 | Retry a model interruption | When the status offers `/retry`, enter it to continue the same turn on the same PID. |
 | Restart after a budget stop | Enter `/restart <new task>` to start a fresh coding PID in this conversation. |
 | Change project trust | Use `/permissions` to inspect or revoke authorization. |
-| Find commands or exit | Ctrl+P opens the command palette. Ctrl+Q closes the workbench. |
+| Find commands or exit | Ctrl+P opens the command palette, which lists suggested commands first and shows each shortcut. Ctrl+X followed by a letter runs a command directly, for example Ctrl+X N for a new session. With text selected in the input, Ctrl+X cuts it instead. F1 lists every shortcut. Ctrl+Q, or Ctrl+C twice on an empty input, closes the workbench. |
+| Change the look | `/themes` previews themes as you move through the list. Esc restores the previous theme. The selection is saved for this project. Set `gui.tui_theme` to change the default. On terminals wider than 120 columns, a sidebar shows the session title, model usage, turns and project trust. `/sidebar` hides or shows it. |
 
-Agent replies render headings, lists, inline code and highlighted code blocks.
+Agent replies render headings, lists, quotes, inline code and highlighted code
+blocks. Consecutive tool steps collapse into one line that counts commands,
+edits, reads and model calls, and names the step that is running. A direct
+command shows its last lines until you expand it.
 Approval cards sit above the composer while you scroll the conversation. Use
-Tab or Shift+Tab to focus a card, review its operation and target, then press
-Enter on the intended decision. The review panel opens beside the conversation
+Tab or Shift+Tab to focus a card, review its operation and target, move between
+its choices with ← and →, then press Enter on the intended decision. The review panel opens beside the conversation
 at 100 columns or more and fills smaller terminals. Resizing preserves the
 selected file. A turn's patch covers its execution interval, including
 concurrent edits made during that time.

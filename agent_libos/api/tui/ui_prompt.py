@@ -17,23 +17,46 @@ from agent_libos.models.exceptions import HumanApprovalRequired
 
 from .errors import WorkbenchInputError
 from .presentation import terminal_text
-from .ui_dialogs import Choice
+from .ui_dialogs import Choice, choice_prompt
 from .ui_labels import problem_text
 from .workspace import accepts_mention_after, mention_for_path
 
 
+@dataclass(frozen=True)
+class CommandSpec:
+    english: str
+    chinese: str
+    group: str
+    keys: str = ""
+    suggested: bool = False
+
+
+COMMAND_GROUPS = {"Suggested": "建议", "Session": "会话", "Agent": "智能体", "View": "视图", "System": "系统"}
 COMMANDS = {
-    "/new": ("New session", "新建会话"),
-    "/sessions": ("Switch session", "切换会话"),
-    "/models": ("Choose model", "选择模型"),
-    "/diff": ("Review changes", "审阅改动"),
-    "/permissions": ("Project permissions", "项目权限"),
-    "/stop": ("Stop current turn", "停止本轮"),
-    "/retry": ("Retry interrupted model request", "重试中断的模型请求"),
-    "/restart": ("Restart with a new task", "用新任务重启进程"),
-    "/quit": ("Quit", "退出"),
-    "/help": ("Show commands", "查看命令"),
+    "/new": CommandSpec("New session", "新建会话", "Session", "ctrl+x n", True),
+    "/sessions": CommandSpec("Switch session", "切换会话", "Session", "ctrl+o", True),
+    "/diff": CommandSpec("Review changes", "审阅改动", "Session", "ctrl+x d", True),
+    "/models": CommandSpec("Choose model", "选择模型", "Agent", "ctrl+x m", True),
+    "/stop": CommandSpec("Stop current turn", "停止本轮", "Agent", "esc esc"),
+    "/retry": CommandSpec("Retry interrupted model request", "重试中断的模型请求", "Agent", "ctrl+x r"),
+    "/restart": CommandSpec("Restart with a new task", "用新任务重启进程", "Agent"),
+    "/permissions": CommandSpec("Project permissions", "项目权限", "System", "ctrl+x p", True),
+    "/themes": CommandSpec("Change theme", "切换主题", "View", "ctrl+x t"),
+    "/sidebar": CommandSpec("Toggle sidebar", "显示或隐藏侧栏", "View", "ctrl+x b"),
+    "/help": CommandSpec("Keyboard shortcuts", "快捷键", "System", "ctrl+x h"),
+    "/quit": CommandSpec("Quit", "退出", "System", "ctrl+q"),
 }
+
+
+def palette_choices(translate: Callable[[str, str], str]) -> list[Choice]:
+    """Suggested commands first, then every command under its group, each with its key."""
+    def choice(key: str, spec: CommandSpec, group: str) -> Choice:
+        return Choice(key, f"{translate(spec.english, spec.chinese)}   {key}", spec.keys,
+                      translate(group, COMMAND_GROUPS[group]))
+    suggested = [choice(k, spec, "Suggested") for k, spec in COMMANDS.items() if spec.suggested]
+    order = {group: index for index, group in enumerate(COMMAND_GROUPS)}
+    rest = sorted(COMMANDS.items(), key=lambda item: order[item[1].group])
+    return suggested + [choice(k, spec, spec.group) for k, spec in rest]
 
 
 @dataclass(frozen=True)
@@ -68,9 +91,14 @@ class Composer(TextArea):
 class PromptBox(Vertical):
     DEFAULT_CSS = """
     PromptBox { height: auto; }
-    PromptBox #suggestions { height: auto; max-height: 6; margin: 0 1; padding: 0 1;
-        border: none; background: $surface; }
-    PromptBox #completion-note { height: auto; padding: 0 2; color: $text-muted; }
+    PromptBox #suggestions { height: auto; max-height: 8; margin: 0 0 0 1; padding: 0;
+        border: none; background: $surface; scrollbar-size-vertical: 1; }
+    PromptBox #completion-note { height: auto; padding: 0 1; color: $text-muted; }
+    PromptBox #composer { height: auto; min-height: 1; max-height: 10; margin: 0; padding: 0 1;
+        border: none; border-left: heavy $accent; background: $surface; }
+    PromptBox #composer:focus { border: none; border-left: heavy $accent; }
+    PromptBox.-shell #composer, PromptBox.-shell #composer:focus { border-left: heavy $warning; }
+    PromptBox #composer .text-area--cursor-line { background: $surface; }
     """
 
     def __init__(
@@ -81,15 +109,16 @@ class PromptBox(Vertical):
         super().__init__(id="prompt")
         self.t, self.search, self.command, self.on_approval = translate, search, command, on_approval
         self.history_limit = history_limit
-        self.commands = [Choice(key, f"{key}   {translate(*labels)}") for key, labels in COMMANDS.items()]
+        self.commands = [Choice(key, f"{key}   {translate(spec.english, spec.chinese)}", spec.keys)
+                         for key, spec in COMMANDS.items()]
         self.session = ""
         self.trusted = False
         self.drafts: dict[str, EditorDraft] = {}
         self.sent: dict[str, deque[str]] = {}
         self.history_index: int | None = None
         self.scratch = ""
-        self.editor = Composer(self, translate("Message   ·   / commands   @ file   ! shell",
-                                              "输入消息   ·   / 命令   @ 文件   ! 终端"))
+        self.editor = Composer(self, translate("Ask anything…   / commands   @ files   ! shell",
+                                              "描述你的任务…   / 命令   @ 文件   ! 终端"))
         self.options = OptionList(id="suggestions", markup=False, compact=True)
         self.note = Static("", id="completion-note", markup=False)
         self.anchor: tuple[int, int] | None = None
@@ -161,24 +190,37 @@ class PromptBox(Vertical):
         self.options.display = self.note.display = False
         self.note.update("")
 
+    def choice_key(self, key: str) -> bool:
+        """Keys that act on open inline choices."""
+        if self.anchor is not None:
+            self.update_query()
+        if self.anchor is None:
+            return False
+        if key == "escape":
+            self.dismiss_choices()
+            return True
+        if key in {"tab", "enter"}:
+            self.accept(self.options.highlighted, execute=key == "enter")
+            return True
+        if self.matches and key in {"up", "down"}:
+            if key == "up":
+                self.options.action_cursor_up()
+            else:
+                self.options.action_cursor_down()
+            return True
+        return False
+
     def edit_key(self, event: events.Key) -> bool:
         key = event.key
         editor = self.editor
-        if self.anchor is not None:
-            self.update_query()
-        if self.anchor is not None:
-            if key == "escape":
-                self.dismiss_choices()
-                return True
-            if key in {"tab", "enter"}:
-                self.accept(self.options.highlighted, execute=key == "enter")
-                return True
-            if self.matches and key in {"up", "down"}:
-                if key == "up":
-                    self.options.action_cursor_up()
-                else:
-                    self.options.action_cursor_down()
-                return True
+        if self.choice_key(key):
+            return True
+        if key == "ctrl+c" and editor.selection.is_empty and editor.text:
+            # Clear first; an empty composer lets the App confirm quitting.
+            self.dismiss_choices()
+            editor.clear()
+            self.history_index, self.scratch = None, ""
+            return True
         if key in {"up", "down"}:
             if self.recall(-1 if key == "up" else 1):
                 self.dismiss_choices()
@@ -222,6 +264,10 @@ class PromptBox(Vertical):
         if self.trigger == "@" and "#" in query:
             return None  # A line range belongs to the literal reference.
         return query
+
+    @on(TextArea.Changed)
+    def mark_shell(self) -> None:
+        self.set_class(self.editor.text.lstrip().startswith("!"), "-shell")
 
     @on(TextArea.Changed)
     @on(TextArea.SelectionChanged)
@@ -270,7 +316,9 @@ class PromptBox(Vertical):
 
     def show_choices(self, choices: list[Choice], note: str = "") -> None:
         self.matches = choices
-        self.options.set_options(Text(terminal_text(item.label, multiline=False)) for item in choices)
+        aligned = any(item.hint for item in choices)
+        self.options.set_options(choice_prompt(item) if aligned else Text(terminal_text(item.label, multiline=False))
+                                 for item in choices)
         self.options.display = bool(choices)
         self.note.display = True
         if choices:

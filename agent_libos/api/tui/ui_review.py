@@ -102,10 +102,14 @@ class ReviewDocument:
         return cls(text, tuple(files))
 
 
-def _colored_patch(text: str) -> Text:
+def colored_patch(text: str) -> Text:
+    """Color unified-diff lines of untrusted patch text without interpreting markup."""
     patch = Text()
     for line in terminal_text(text).splitlines(keepends=True):
-        style = "cyan" if line.startswith("@@") else {"+": "green", "-": "red"}.get(line[:1], "")
+        if line.startswith(("+++ ", "--- ", "diff --git ")):
+            style = "bold"
+        else:
+            style = "cyan" if line.startswith("@@") else {"+": "green", "-": "red"}.get(line[:1], "")
         patch.append(line, style)
     return patch
 
@@ -169,7 +173,7 @@ class DiffReview(Vertical):
         text = self.document.text
         if self.selected:
             text = text[self.selected.start:self.selected.end]
-        self.patch.update(_colored_patch(text))
+        self.patch.update(colored_patch(text))
         self.body.scroll_home(animate=False)
 
     @on(OptionList.OptionHighlighted)

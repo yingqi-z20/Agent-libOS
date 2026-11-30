@@ -5,32 +5,51 @@ import asyncio
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from functools import partial
+import json
 import locale
-from pathlib import Path
+import time
 from typing import Any, TYPE_CHECKING
 from uuid import uuid4
 
+from rich.cells import cell_len
+from rich.syntax import Syntax
 from rich.text import Text
 from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
-from textual.widgets import Button, Collapsible, Input, Static
+from textual.widget import Widget
+from textual.widgets import Button, Input, Static
 
 from agent_libos.models.exceptions import HumanApprovalRequired
 
 from .errors import SubmissionNotStarted
 from .presentation import terminal_text
-from .ui_dialogs import Choice, Picker
-from .ui_markdown import assistant_markdown
-from .ui_prompt import COMMANDS, Composer, PromptBox
+from .ui_chrome import Home, Sidebar, display_path
+from .ui_dialogs import Choice, HelpScreen, LeaderScreen, Picker
+from .ui_labels import SPINNER, compact_number, problem_text, state_label, status_family
+from .ui_prompt import COMMANDS, Composer, PromptBox, palette_choices
 from .ui_review import DiffReview, ReviewDocument
-from .ui_labels import problem_text, state_label
+from .ui_transcript import (
+    Activity, AgentMessage, CommandBlock, TurnDiff, TurnFooter, UserMessage, glyph_text,
+)
 
 if TYPE_CHECKING:
     from .controller import Workbench
+
+__all__ = ["Activity", "Approval", "TurnDiff", "WorkbenchApp", "conversation_rows"]
+
+# The leader key (ctrl+x) followed by one of these keys runs a command.
+LEADER_KEYS = (
+    ("n", "/new"), ("l", "/sessions"), ("d", "/diff"), ("m", "/models"), ("s", "/stop"), ("r", "/retry"),
+    ("p", "/permissions"), ("t", "/themes"), ("b", "/sidebar"), ("h", "/help"), ("q", "/quit"),
+)
+_INTERRUPT_WINDOW_S = 5.0
+_QUIT_WINDOW_S = 2.0
+_SIDEBAR_MIN_WIDTH = 121
 
 
 def conversation_rows(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -48,67 +67,30 @@ def conversation_rows(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
-class Activity(Collapsible):
-    """Keep the same fold and keyboard focus as model/tool activity arrives."""
-
-    def __init__(self, steps: list[dict[str, Any]], chinese: bool) -> None:
-        self.detail = Static("", markup=False)
-        self.results: dict[str, str] = {}
-        self.steps = steps
-        self.chinese = chinese
-        super().__init__(self.detail, classes="activity")
-        self.update_steps(steps, chinese)
-
-    def update_steps(self, steps: list[dict[str, Any]], chinese: bool) -> None:
-        self.steps = steps
-        self.chinese = chinese
-        count = len(steps)
-        summary = f"{count} 个步骤" if chinese else f"{count} {'step' if count == 1 else 'steps'}"
-        labels = [f"{state_label(step.get('title') or 'Tool', chinese)}  ·  {state_label(step['text'], chinese)}"
-                  for step in steps]
-        self.title = Text(f"{summary}   {labels[-1]}")
-        self.detail.update("\n".join(label + ("\n" + self.results[step["id"]] if step["id"] in self.results else "")
-                                     for label, step in zip(labels, steps)))
-        if self.is_mounted and not self.collapsed:
-            self.run_worker(self.load_details(), group="details", exclusive=True)
-
-    async def load_details(self) -> None:
-        for step in self.steps:
-            if step.get("has_detail") and step["id"] not in self.results:
-                try:
-                    value = await self.app.call(self.app.controller.tool_detail, step["id"])
-                except Exception:
-                    # Project trust or the underlying result may have changed since the snapshot.
-                    value = "Tool result unavailable"
-                if self.collapsed or not self.is_mounted:
-                    return
-                status, separator, body = value.partition("\n")
-                self.results[step["id"]] = state_label(status, self.chinese) + separator + terminal_text(body)
-        labels = []
-        for step in self.steps:
-            labels.append(f"{state_label(step.get('title') or 'Tool', self.chinese)}  ·  {state_label(step['text'], self.chinese)}")
-            if step["id"] in self.results:
-                labels.append(self.results[step["id"]])
-        self.detail.update("\n".join(labels))
-
-    async def on_collapsible_expanded(self, event: Collapsible.Expanded) -> None:
-        if event.collapsible is self:
-            await self.load_details()
-
-    def on_collapsible_collapsed(self, event: Collapsible.Collapsed) -> None:
-        if event.collapsible is self:
-            self.results.clear()
-            self.detail.update("")
-
-
-class TurnDiff(Button):
-    def __init__(self, turn_id: str, label: str) -> None:
-        super().__init__(label, compact=True, classes="turn-diff")
-        self.turn_id = turn_id
+def _detail_text(detail: str) -> Text:
+    """Highlight a JSON-only operation preview; any other detail stays plain."""
+    try:
+        json.loads(detail)
+    except ValueError:
+        return Text(detail)
+    highlighted = Syntax(detail, "json", theme="ansi_dark", word_wrap=True).highlight(detail)
+    highlighted.rstrip_end(len(detail))
+    return highlighted
 
 
 class Approval(Vertical):
     """A decision always carries the exact projected request the user saw."""
+
+    DEFAULT_CSS = """
+    Approval { height: auto; margin: 1 0 0 0; padding: 0 1; border-left: heavy $warning; background: $surface; }
+    Approval:focus-within { border-left: heavy $accent; }
+    Approval .approval-title { color: $warning; text-style: bold; height: auto; }
+    Approval .approval-detail { color: $text-muted; height: auto; }
+    Approval Input { margin: 1 0 0 0; }
+    Approval .actions { height: auto; min-height: 1; margin: 1 0 0 0; }
+    Approval .actions Button { width: auto; min-width: 6; margin: 0 1 0 0; }
+    Approval .approval-keys { color: $text-muted; height: auto; }
+    """
 
     class Decision(Message):
         def __init__(self, request_id: str, choice: str, answer: str) -> None:
@@ -122,11 +104,13 @@ class Approval(Vertical):
         self.actions: dict[Button, str] = {}
 
     def compose(self) -> ComposeResult:
-        yield Static(self.translate("Your decision", "等待你的决定"), classes="role")
+        question = self.request.get("allow_answer")
+        title = self.translate("Question", "需要你回答") if question else self.translate("Permission required", "需要你的决定")
+        yield Static("△ " + title, classes="approval-title role", markup=False)
         yield Static(terminal_text(self.request["prompt"]), markup=False)
         if self.request.get("detail"):
-            yield Static(terminal_text(self.request["detail"]), markup=False)
-        if self.request.get("allow_answer"):
+            yield Static(_detail_text(terminal_text(self.request["detail"])), classes="approval-detail", markup=False)
+        if question:
             yield Input(placeholder=self.translate("Your answer", "你的回答"))
         labels = {
             "approve": self.translate("Approve", "批准"),
@@ -142,6 +126,16 @@ class Approval(Vertical):
                 button = Button(Text(terminal_text(label, multiline=False)), compact=True)
                 self.actions[button] = choice["id"]
                 yield button
+        yield Static(self.translate("tab focus   ←→ select   enter confirm", "Tab 聚焦   ←→ 选择   Enter 确认"),
+                     classes="approval-keys", markup=False)
+
+    def on_key(self, event: events.Key) -> None:
+        focused = self.app.focused
+        if event.key in {"left", "right"} and isinstance(focused, Button) and focused in self.actions:
+            event.stop()
+            buttons = list(self.actions)
+            step = 1 if event.key == "right" else -1
+            buttons[(buttons.index(focused) + step) % len(buttons)].focus()
 
     @on(Input.Submitted)
     def submit_answer(self, event: Input.Submitted) -> None:
@@ -162,6 +156,28 @@ class Approval(Vertical):
         self.post_message(self.Decision(self.request["id"], choice, answer))
 
 
+def _relative_time(created_at: str, chinese: bool) -> tuple[str, str]:
+    """Group sessions by local day and describe their age briefly."""
+    try:
+        moment = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return "", ""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
+    local = moment.astimezone()
+    today = now.astimezone().date()
+    days = (today - local.date()).days
+    group = ("今天" if chinese else "Today") if days == 0 else (
+        ("昨天" if chinese else "Yesterday") if days == 1 else local.strftime("%Y-%m-%d"))
+    seconds = max(0, int((now - moment).total_seconds()))
+    for size, en, zh in ((86400, "d", "天"), (3600, "h", "小时"), (60, "m", "分钟")):
+        if seconds >= size:
+            count = seconds // size
+            return group, (f"{count} {zh}前" if chinese else f"{count}{en} ago")
+    return group, ("刚刚" if chinese else "just now")
+
+
 class WorkbenchApp(App[None]):
     TITLE = "Agent libOS"
     ENABLE_COMMAND_PALETTE = False
@@ -169,46 +185,51 @@ class WorkbenchApp(App[None]):
         Binding("ctrl+p", "commands", "Commands", priority=True),
         Binding("ctrl+o", "sessions", "Sessions", priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True),
-        Binding("escape", "close_diff", "Close review", show=False),
+        Binding("ctrl+x", "leader", "More", priority=True, show=False),
+        Binding("pageup", "scroll_transcript(-1)", show=False, priority=True),
+        Binding("pagedown", "scroll_transcript(1)", show=False, priority=True),
+        Binding("ctrl+home", "transcript_edge('home')", show=False, priority=True),
+        Binding("ctrl+end", "transcript_edge('end')", show=False, priority=True),
+        Binding("f1", "help", "Help", show=False),
+        Binding("escape", "escape", "Close review", show=False),
     ]
     CSS = """
     Screen { background: $background; }
-    #bar { height: 3; padding: 0 1; align-vertical: middle; background: $surface; }
-    #entries, #approvals { height: auto; }
-    #brand { width: auto; color: $accent; text-style: bold; padding-right: 2; }
-    #project { width: 1fr; color: $text-muted; height: 1; }
-    #bar Button, .actions Button { width: auto; min-width: 6; margin: 0 1 0 0; }
     #main { height: 1fr; }
-    #chat { width: 1fr; }
-    #history-nav { height: 1; padding: 0 2; }
+    #chat { width: 1fr; padding: 0 2; }
+    #history-nav { height: 1; }
     #history-nav Button { width: auto; min-width: 9; margin-right: 1; }
-    #timeline { height: 1fr; padding: 0 2; }
+    #timeline { height: 1fr; scrollbar-size-vertical: 1; scrollbar-background: $background;
+        scrollbar-background-hover: $background; scrollbar-background-active: $background;
+        scrollbar-color: $panel; scrollbar-color-hover: $accent 60%; scrollbar-color-active: $accent; }
+    #entries, #approvals { height: auto; }
+    #entries { padding-bottom: 1; }
+    #jump-row { height: 1; align-horizontal: right; }
+    #jump-latest { width: auto; min-width: 0; color: $accent; background: $background; text-style: none; }
     #input-stack { height: auto; }
-    #welcome { display: none; height: 2; padding: 0 2; text-style: bold; }
+    #home { display: none; }
     #chat.home { align: center middle; }
-    #chat.home #timeline { display: none; }
-    #chat.home #welcome { display: block; }
-    #chat.home #input-stack { max-width: 80; }
-    #decision-dock { height: auto; max-height: 32vh; padding: 0 1; }
-    #status-bar { height: auto; padding-right: 1; align-vertical: middle; }
-    #status { max-height: 2; width: 1fr; }
+    #chat.home #timeline, #chat.home #history-nav, #chat.home #jump-row { display: none; }
+    #chat.home #home { display: block; }
+    #chat.home #input-stack { max-width: 75; }
+    #decision-dock { height: auto; max-height: 32vh; margin-bottom: 1; scrollbar-size-vertical: 1; }
+    #notice { height: auto; padding: 0 1; color: $warning; }
+    #status-bar { height: 1; padding-left: 2; }
+    #status { width: 1fr; height: 1; }
     #open-models { width: auto; min-width: 8; }
-    .review-only #chat, .review-only #bar { display: none; }
+    #footer { height: 1; }
+    #activity { width: auto; height: 1; padding-right: 2; }
+    #permissions { width: auto; min-width: 0; height: 1; background: $background; color: $text-muted;
+        text-style: none; }
+    #permissions:hover, #permissions:focus { color: $text; background: $surface; }
+    #permissions.-untrusted { color: $warning; }
+    #hint { width: 1fr; height: 1; color: $text-muted; text-align: right; }
+    .review-only #chat, .review-only #sidebar { display: none; }
     .review-only #review { width: 1fr; border: none; }
-    .activity { margin: 0; padding: 0 1; border: none; height: auto; }
-    .activity CollapsibleTitle { color: $text-muted; padding: 0; }
-    .entry, .approval { height: auto; margin: 1 0 0 0; padding: 0 1; }
-    .turn-heading { height: 1; }
-    .turn-heading .role { width: 1fr; }
-    .turn-diff { width: auto; min-width: 7; }
+    .entry { height: auto; margin: 1 0 0 0; padding: 0 1; }
     .role { color: $accent; text-style: bold; }
-    .approval { border: round $warning; }
-    .actions { height: auto; min-height: 1; }
-    #composer { height: 5; margin: 0 1; border: tall $panel; padding: 0 1; }
-    #composer:focus { border: tall $accent; }
-    #status, #hint { height: auto; padding: 0 2; color: $text-muted; }
-    #hint { max-height: 2; }
     """
+
     def __init__(self, controller: Workbench, language: str | None = None) -> None:
         super().__init__()
         self.controller = controller
@@ -220,27 +241,28 @@ class WorkbenchApp(App[None]):
         self.layout_revision = 0
         self.last_rows: list[dict[str, Any]] = []
         self.last_requests: list[dict[str, Any]] = []
-        self.row_widgets: list[Vertical | Collapsible] = []
+        self.row_widgets: list[Widget] = []
         self.operation_pending = False
         self.poll_error = ""
         self.review_epoch = 0
         self.open_review: tuple[str, str | None] | None = None
         self.default_screen_ready = False
+        self.sidebar_enabled = True
+        self.busy_since: float | None = None
+        self.interrupt_armed_at: float | None = None
+        self.quit_armed_at: float | None = None
+        self.frame = 0
+        self.applied_theme: str | None = None
+        self.version = _version()
 
     def t(self, english: str, chinese: str) -> str:
         return chinese if self.chinese else english
 
     def compose(self) -> ComposeResult:
-        with Horizontal(id="bar"):
-            yield Static("Agent libOS", id="brand")
-            self.project_label = Static("", id="project", markup=False)
-            yield self.project_label
-            self.trust_button = Button(self.t("Permissions", "权限"), id="permissions", compact=True)
-            yield self.trust_button
-            yield Button(self.t("Sessions", "会话"), id="sessions", compact=True)
-            yield Button(self.t("Diff", "改动"), id="diff", compact=True)
         with Horizontal(id="main"):
-            with Vertical(id="chat"):
+            self.chat = Vertical(id="chat")
+            with self.chat:
+                yield Home(id="home")
                 self.history_nav = Horizontal(id="history-nav")
                 with self.history_nav:
                     self.older = Button(self.t("← Older", "← 更早"), id="older", compact=True)
@@ -251,25 +273,34 @@ class WorkbenchApp(App[None]):
                 with self.log_view:
                     self.entries = Vertical(id="entries")
                     yield self.entries
+                self.jump_row = Horizontal(id="jump-row")
+                with self.jump_row:
+                    yield Button(self.t("Jump to latest ↓", "回到最新 ↓"), id="jump-latest", compact=True)
                 with Vertical(id="input-stack"):
-                    yield Static(self.t("What would you like to change?", "你想改点什么？"), id="welcome")
                     self.decision_dock = VerticalScroll(id="decision-dock")
                     with self.decision_dock:
                         self.approvals = Vertical(id="approvals")
                         yield self.approvals
+                    self.notice = Static("", id="notice", markup=False)
+                    yield self.notice
+                    self.prompt = PromptBox(self.t, self.controller.config.gui.tui_input_history_limit,
+                                            self.search_files, self.command, self.show_problem)
+                    self.composer = self.prompt.editor
+                    yield self.prompt
                     with Horizontal(id="status-bar"):
                         self.status_line = Static("", id="status", markup=False)
                         yield self.status_line
                         self.model_button = Button("/models", id="open-models", compact=True)
                         yield self.model_button
-                    self.prompt = PromptBox(self.t, self.controller.config.gui.tui_input_history_limit,
-                                            self.search_files, self.command, self.show_problem)
-                    self.composer = self.prompt.editor
-                    yield self.prompt
-                    yield Static(self.t(
-                        "Enter send  Ctrl+J newline  Ctrl+P commands  Ctrl+O sessions  Ctrl+Q quit",
-                        "Enter 发送  Ctrl+J 换行  Ctrl+P 命令  Ctrl+O 会话  Ctrl+Q 退出",
-                    ), id="hint")
+                    with Horizontal(id="footer"):
+                        self.activity = Static("", id="activity", markup=False)
+                        yield self.activity
+                        self.trust_button = Button("", id="permissions", compact=True)
+                        yield self.trust_button
+                        self.hint = Static("", id="hint", markup=False)
+                        yield self.hint
+            self.sidebar = Sidebar(self.t, self.chinese)
+            yield self.sidebar
             self.review = DiffReview(self.t)
             yield self.review
 
@@ -277,15 +308,27 @@ class WorkbenchApp(App[None]):
         return await self.call(self.controller.files, query)
 
     def on_mount(self) -> None:
+        theme = getattr(self.controller.config.gui, "tui_theme", None)
+        if theme in self.available_themes:
+            self.theme = theme
         self.history_nav.display = False
         self.decision_dock.display = False
         self.model_button.display = False
-        self.query_one("#chat").add_class("home")
+        self.jump_row.display = False
+        self.notice.display = False
+        self.activity.display = False
+        self.sidebar.display = False
+        self.chat.add_class("home")
         self.review.display = False
         self.composer.focus()
         self.default_screen_ready = True
+        self.theme_changed_signal.subscribe(self, self.recolor)
+        self.watch(self.log_view, "scroll_y", self.update_jump, init=False)
+        self.set_composer_height(self.size.height)
+        self.update_footer()
         self.poll()
         self.set_interval(self.controller.config.gui.tui_poll_interval_s, self.poll)
+        self.set_interval(0.1, self.tick)
 
     def on_unmount(self) -> None:
         self.send_intent = None
@@ -306,7 +349,7 @@ class WorkbenchApp(App[None]):
                 new_state = await self.call(self.controller.snapshot)
             except Exception as exc:
                 self.poll_error = problem_text(exc)
-                self.status_line.update(self.poll_error)
+                self.update_notice()
                 return
             self.poll_error = ""
             old_id = self.state.get("session_id")
@@ -314,29 +357,174 @@ class WorkbenchApp(App[None]):
             if changed or (self.state.get("trusted") and not new_state["trusted"]):
                 self.action_close_diff()
             self.prompt.bind_session(new_state["session_id"], new_state["trusted"])
+            busy = bool(new_state.get("busy"))
+            if (changed or not busy or not self.state.get("busy")
+                    or self.state.get("active_turn_id") != new_state.get("active_turn_id")):
+                self.busy_since = time.monotonic() if busy else None
+                self.interrupt_armed_at = None
             self.state = new_state
-            path = Path(new_state["project"])
-            self.project_label.update(terminal_text(path.name or str(path), multiline=False))
-            self.project_label.tooltip = Text(terminal_text(str(path), multiline=False))
-            self.trust_button.label = self.t("Access", "权限") if new_state["trusted"] else self.t("Trust project", "信任项目")
-            trust = self.t("Trusted", "已信任") if new_state["trusted"] else self.t("Untrusted project", "项目未获信任")
-            status = [trust, terminal_text(new_state["model"], multiline=False),
-                      state_label(new_state["status"], self.chinese)]
-            model = next((m for m in new_state["models"] if m["id"] == new_state["model"]), {})
-            env = model.get("missing_env")
-            self.model_button.display = bool(env)
-            if env:
-                status.append(self.t("Missing ", "缺少 ") + terminal_text(env, multiline=False))
-            self.status_line.update("  ·  ".join(status))
+            theme = new_state.get("theme")
+            if theme and theme != self.applied_theme and theme in self.available_themes:
+                self.applied_theme = theme
+                self.theme = theme
             has_history = new_state.get("has_history", bool(new_state["items"] or new_state["turns"]))
-            self.screen_stack[0].query_one("#chat").set_class(not (has_history or new_state["requests"]), "home")
+            self.chat.set_class(not (has_history or new_state["requests"]), "home")
             has_older, has_newer = new_state.get("has_older", False), new_state.get("has_newer", False)
             self.history_nav.display = has_older or has_newer
             self.older.disabled, self.newer.disabled = not has_older, not has_newer
+            self.update_jump()
+            self.update_status()
+            self.update_notice()
+            self.update_footer()
+            self.apply_layout(self.size.width)
             rows = conversation_rows(new_state["items"])
             requests = new_state["requests"]
             if changed or rows != self.last_rows or requests != self.last_requests:
                 await self.update_log(rows, requests, changed)
+
+    # -- Chrome -----------------------------------------------------------------------------
+
+    def current_model(self) -> dict[str, Any]:
+        return next((m for m in self.state.get("models", []) if m["id"] == self.state.get("model")), {})
+
+    def model_text(self) -> str:
+        model = self.current_model()
+        return terminal_text(model.get("label") or self.state.get("model") or "", multiline=False)
+
+    def session_title(self) -> str:
+        title = self.state.get("title")
+        if isinstance(title, str) and title.strip():
+            return terminal_text(title, multiline=False)
+        return self.t("New session", "新会话")
+
+    def update_status(self) -> None:
+        """The row under the composer names the agent and model, or the shell for `!` input."""
+        line = Text()
+        if self.prompt.has_class("-shell"):
+            line.append(self.t("Shell", "终端"), style="bold yellow")
+            line.append("  " + self.t("runs one command under the project's shell policy",
+                                      "按项目的命令策略运行一条命令"), style="dim")
+        else:
+            line.append(self.t("Coding", "编码"), style="bold")
+            line.append("  " + self.model_text(), style="dim")
+        env = self.current_model().get("missing_env")
+        self.model_button.display = bool(env)
+        if env:
+            line.append("  ·  " + self.t("Missing ", "缺少 ") + terminal_text(env, multiline=False), style="yellow")
+        self.status_line.update(line)
+
+    def update_notice(self) -> None:
+        """Surface only states that need the reader: retries, budget stops and failures."""
+        if self.poll_error:
+            self.notice.update(Text("✗ " + self.poll_error))
+            self.notice.display = True
+            return
+        status = self.state.get("status", "")
+        family = status_family(status) if status else "done"
+        if family in {"attention", "stopped", "failed", "unknown"} and status not in {"killed", "cancelled"}:
+            text = Text()
+            text.append_text(glyph_text(status))
+            text.append(" " + state_label(status, self.chinese))
+            self.notice.update(text)
+            self.notice.display = True
+        else:
+            self.notice.display = False
+
+    def chat_width(self, width: int) -> int:
+        """The conversation column's content width for a terminal width, before layout runs."""
+        if self.open_review is not None:
+            width = 0 if width < 100 else width - int(width * 0.45)
+        elif self.sidebar.display:
+            width -= Sidebar.WIDTH
+        return max(0, width - 4)
+
+    def update_footer(self, width: int | None = None) -> None:
+        """Left: what is running, or the project. Right: usage and the key to everything."""
+        width = self.chat_width(self.size.width if width is None else width)
+        working = bool(self.state.get("busy"))
+        self.activity.display = working
+        self.trust_button.display = not working
+        if working:
+            elapsed = int(time.monotonic() - (self.busy_since or time.monotonic()))
+            text = Text(SPINNER[self.frame % len(SPINNER)] + " ", style="bold")
+            text.append(self.t("Working", "运行中"))
+            text.append(f"  {elapsed // 60}m {elapsed % 60:02d}s" if elapsed >= 60 else f"  {elapsed}s", style="dim")
+            if self.interrupt_armed():
+                text.append("  " + self.t("esc again to interrupt", "再按 esc 中断"), style="bold yellow")
+            else:
+                text.append("  " + self.t("esc interrupt", "esc 中断"), style="dim")
+            self.activity.update(text)
+        elif self.state:
+            # Trust comes first so a long project path cannot push it out of view.
+            trusted = self.state.get("trusted")
+            label = Text()
+            if not trusted:
+                label.append("○ " + self.t("Untrusted project", "项目未获信任") + "  ")
+            label.append(display_path(self.state["project"], limit=max(12, width // 3)))
+            self.trust_button.label = label
+            self.trust_button.set_class(not trusted, "-untrusted")
+        # Right side, by priority: the palette key, usage, then the leader key; whatever fits.
+        if self.chat.has_class("home"):
+            width = min(width, 75)
+        shown = self.activity.content if working else self.trust_button.label
+        room = width - cell_len(getattr(shown, "plain", str(shown))) - 4
+        usage = self.state.get("usage") or {}
+        candidates = [(1, "ctrl+p " + self.t("commands", "命令"))]
+        if usage.get("tokens") and not self.sidebar.display:
+            candidates.append((0, compact_number(int(usage["tokens"])) + (" token" if self.chinese else " tokens")))
+        candidates.append((2, "ctrl+x " + self.t("more", "更多")))
+        pieces = []
+        for position, text in candidates:
+            if cell_len(text) + 3 <= room:
+                pieces.append((position, text))
+                room -= cell_len(text) + 3
+        self.hint.update(Text("   ".join(text for _, text in sorted(pieces))))
+
+    def tick(self) -> None:
+        if self.state.get("busy"):
+            self.frame += 1
+            self.update_footer()
+
+    def set_composer_height(self, height: int) -> None:
+        self.composer.styles.max_height = max(6, height // 3)
+
+    def apply_layout(self, width: int) -> None:
+        if not self.default_screen_ready:
+            return
+        review_only = self.open_review is not None and width < 100
+        self.screen_stack[0].set_class(review_only, "review-only")
+        home = self.chat.has_class("home")
+        show = (self.sidebar_enabled and width >= _SIDEBAR_MIN_WIDTH and self.open_review is None
+                and not home and bool(self.state))
+        if show:
+            self.sidebar.update_state(self.state, self.session_title(), self.model_text(), self.version)
+        if self.sidebar.display != show:
+            self.sidebar.display = show
+            self.update_footer(width)
+
+    def set_review_layout(self, width: int) -> None:
+        self.apply_layout(width)
+
+    def on_resize(self, event: events.Resize) -> None:
+        if self.default_screen_ready:
+            self.set_composer_height(event.size.height)
+            self.apply_layout(event.size.width)
+            self.update_footer(event.size.width)
+
+    def update_jump(self, _value: float | None = None) -> None:
+        view = self.log_view
+        self.jump_row.display = not self.chat.has_class("home") and (
+            self.state.get("has_newer", False) or (view.max_scroll_y > 0 and not view.is_vertical_scroll_end)
+        )
+
+    def code_background(self) -> str | None:
+        return self.get_css_variables().get("surface")
+
+    def recolor(self, _theme: Any = None) -> None:
+        for message in self.entries.query(AgentMessage):
+            message.recolor(self.code_background())
+
+    # -- Transcript ---------------------------------------------------------------------------
 
     async def update_log(self, rows: list[dict[str, Any]], requests: list[dict[str, Any]], changed: bool) -> None:
         self.layout_revision += 1
@@ -395,11 +583,12 @@ class WorkbenchApp(App[None]):
             if widget is None or previous != item:
                 if isinstance(widget, Activity):
                     widget.update_steps(item["steps"], self.chinese)
+                elif isinstance(widget, CommandBlock):
+                    widget.update_item(item)
+                elif isinstance(widget, TurnFooter):
+                    widget.set_state(item["text"], self.chinese)
                 else:
-                    replacement = self.row(item, key[2])
-                    if isinstance(widget, Collapsible) and isinstance(replacement, Collapsible):
-                        replacement.collapsed = widget.collapsed
-                    widget = replacement
+                    widget = self.row(item, key[2])
             ordered.append(widget)
         retained = set(ordered)
         obsolete = [widget for widget in self.row_widgets if widget not in retained]
@@ -414,7 +603,7 @@ class WorkbenchApp(App[None]):
         self.row_widgets = ordered
 
     def finish_scroll(self, revision: int, previous_y: float, follow: bool,
-                      anchor: tuple[Vertical | Collapsible, int] | None) -> None:
+                      anchor: tuple[Widget, int] | None) -> None:
         # Respect scrolling performed by the reader while Textual measured the new rows.
         if revision != self.layout_revision or self.log_view.scroll_y != min(previous_y, self.log_view.max_scroll_y):
             return
@@ -422,33 +611,25 @@ class WorkbenchApp(App[None]):
             self.log_view.scroll_end(animate=False, immediate=True)
         elif anchor and anchor[0].is_mounted:
             self.log_view.scroll_relative(y=anchor[0].virtual_region.y - anchor[1], animate=False, immediate=True)
+        self.update_jump()
 
-    def row(self, item: dict[str, Any], turn_id: str | None = None) -> Vertical | Collapsible:
+    def row(self, item: dict[str, Any], turn_id: str | None = None) -> Widget:
         kind = item["kind"]
         if kind == "activity":
             return Activity(item["steps"], self.chinese)
-        labels = {
-            "user": self.t("You", "你"), "assistant": "Agent",
-            "command": self.t("Command", "命令"),
-            "error": self.t("Error", "错误"), "status": self.t("Status", "状态"),
-        }
-        heading = labels.get(kind, terminal_text(kind, multiline=False))
+        if kind == "user":
+            button = TurnDiff(turn_id, self.t("Turn diff", "本轮改动")) if turn_id else None
+            return UserMessage(item["text"], button)
         if kind == "assistant":
-            content = assistant_markdown(item["text"])
-        elif kind == "status":
-            content = state_label(item["text"], self.chinese)
-        else:
-            content = terminal_text(item["text"])
-        body = Static(content, markup=False)
+            return AgentMessage(item["text"], self.code_background())
         if kind == "command":
-            if item.get("title"):
-                heading += "   " + state_label(item["title"], self.chinese)
-            return Collapsible(body, title=Text(heading), classes="entry")
-        role = Static(heading, classes="role", markup=False)
-        if turn_id:
-            return Vertical(Horizontal(role, TurnDiff(turn_id, self.t("Turn diff", "本轮改动")),
-                                       classes="turn-heading"), body, classes="entry")
-        return Vertical(role, body, classes="entry")
+            return CommandBlock(item, self.chinese)
+        if kind == "status":
+            return TurnFooter(item["text"], self.chinese)
+        labels = {"error": self.t("Error", "错误")}
+        heading = labels.get(kind, terminal_text(kind, multiline=False))
+        return Vertical(Static(heading, classes="role", markup=False),
+                        Static(terminal_text(item["text"]), markup=False), classes="entry")
 
     def show_problem(self, exc: Exception) -> None:
         if isinstance(exc, HumanApprovalRequired):
@@ -456,6 +637,8 @@ class WorkbenchApp(App[None]):
             self.poll()
         else:
             self.notify(problem_text(exc), severity="error", markup=False)
+
+    # -- Sending ------------------------------------------------------------------------------
 
     @on(Composer.Send)
     async def send(self) -> None:
@@ -474,6 +657,12 @@ class WorkbenchApp(App[None]):
         else:
             session_id = self.state["session_id"]
             self.ensure_trust(lambda: self.send_draft(session_id, draft))
+
+    @on(Composer.Changed)
+    def composer_changed(self) -> None:
+        self.quit_armed_at = None
+        if self.state:
+            self.update_status()
 
     def ensure_trust(self, callback: Callable[[], Any]) -> None:
         if self.state.get("trusted"):
@@ -499,6 +688,7 @@ class WorkbenchApp(App[None]):
                 self.composer.clear()
             self.send_intent = None
             await self.refresh_view()
+            self.log_view.scroll_end(animate=False)
         except SubmissionNotStarted as exc:
             self.send_intent = None
             self.show_problem(exc.reason)
@@ -506,6 +696,8 @@ class WorkbenchApp(App[None]):
             self.show_problem(exc)
         finally:
             self.operation_pending = False
+
+    # -- Dialogs ------------------------------------------------------------------------------
 
     def permissions(self, after_trust: Callable[[], Any] | None = None) -> None:
         if not self.state:
@@ -527,8 +719,9 @@ class WorkbenchApp(App[None]):
 
     def pick(self, title: str, choices: list[Choice], callback: Callable[[str | None], Any], **kwargs: Any) -> None:
         self.prompt.dismiss_choices()
-        self.push_screen(Picker(title, choices, placeholder=self.t("Filter…", "搜索…"),
-                                **kwargs), callback)
+        kwargs.setdefault("keys", self.t("↑↓ select   enter confirm   esc close", "↑↓ 选择   Enter 确认   Esc 关闭"))
+        kwargs.setdefault("empty", self.t("No results found", "没有匹配项"))
+        self.push_screen(Picker(title, choices, placeholder=self.t("Search…", "搜索…"), **kwargs), callback)
 
     @work
     async def mutate(self, method: Callable[..., Any], *args: Any, after: Callable[[], Any] | None = None) -> None:
@@ -553,14 +746,21 @@ class WorkbenchApp(App[None]):
     def action_commands(self) -> None:
         if len(self.screen_stack) > 1 or not self.state:
             return
-        self.pick(self.t("Commands", "命令"), self.prompt.commands, lambda cmd: self.command(cmd) if cmd else None)
+        self.pick(self.t("Commands", "命令"), palette_choices(self.t),
+                  lambda cmd: self.command(cmd) if cmd else None)
 
     def action_sessions(self) -> None:
         if len(self.screen_stack) > 1 or not self.state:
             return
+        current = self.state["session_id"]
+
         async def load() -> list[Choice]:
             sessions = await self.call(self.controller.session_choices)
-            return [Choice(s["id"], s["title"]) for s in sessions]
+            choices = []
+            for s in sessions:
+                group, age = _relative_time(s.get("created_at", ""), self.chinese)
+                choices.append(Choice(s["id"], s["title"], age, group, s["id"] == current))
+            return choices
 
         self.pick(self.t("Sessions", "会话"), [],
                   lambda key: self.mutate(self.controller.select_session, key) if key else None, load=load)
@@ -572,9 +772,128 @@ class WorkbenchApp(App[None]):
             label = model.get("label") or model["id"]
             if env := model.get("missing_env"):
                 label += "  ·  " + self.t("Missing ", "缺少 ") + env
-            choices.append(Choice(model["id"], label))
+            choices.append(Choice(model["id"], label, current=model["id"] == self.state.get("model")))
         self.pick(self.t("Model", "模型"), choices,
                   lambda key: self.mutate(self.controller.select_model, key) if key else None)
+
+    def themes(self) -> None:
+        original = self.theme
+        choices = [Choice(name, name, current=name == original) for name in sorted(self.available_themes)]
+
+        def preview(name: str) -> None:
+            if name in self.available_themes:
+                self.theme = name
+
+        def chosen(name: str | None) -> None:
+            if not name:
+                self.theme = original
+                return
+            self.theme = name
+            self.applied_theme = name
+            if hasattr(self.controller, "set_theme"):
+                self.mutate(self.controller.set_theme, name)
+
+        self.pick(self.t("Theme", "主题"), choices, chosen, on_highlight=preview)
+
+    def action_help(self) -> None:
+        if len(self.screen_stack) > 1:
+            return
+        t = self.t
+        leader = [(f"ctrl+x {key}", t(COMMANDS[name].english, COMMANDS[name].chinese)) for key, name in LEADER_KEYS]
+        sections = [
+            (t("Anywhere", "全局"), [
+                ("ctrl+p", t("Command palette", "命令面板")), ("ctrl+o", t("Switch session", "切换会话")),
+                ("ctrl+x", t("Leader key: press a letter next", "前导键：随后按一个字母")),
+                ("f1", t("This reference", "本帮助")), ("ctrl+q, ctrl+c ×2", t("Quit", "退出")),
+            ]),
+            (t("Composer", "输入框"), [
+                ("enter", t("Send, or steer the running turn", "发送，或补充正在运行的一轮")),
+                ("ctrl+j, shift+enter", t("New line", "换行")),
+                ("↑ ↓", t("Recall sent inputs from the first or last line", "在首行或末行浏览已发送输入")),
+                ("/  @  !", t("Commands, file ranges, a shell command", "命令、文件片段、终端命令")),
+                ("ctrl+c", t("Clear the input", "清空输入")),
+            ]),
+            (t("Transcript", "对话"), [
+                ("pageup pagedown", t("Scroll half a page", "滚动半页")),
+                ("ctrl+home ctrl+end", t("First or latest", "跳到开头或最新")),
+                ("esc esc", t("Interrupt the running turn", "中断正在运行的一轮")),
+                ("tab", t("Move to approvals, steps and commands", "在审批卡、步骤和命令间移动")),
+                ("enter", t("Expand the focused step or command", "展开聚焦的步骤或命令")),
+            ]),
+            (t("Review", "审阅"), [
+                ("↑ ↓, enter", t("Choose a file, read its patch", "选择文件，阅读补丁")),
+                ("shift+tab, esc", t("Back to the list, close", "返回列表，关闭")),
+            ]),
+            (t("Leader", "前导键"), leader),
+        ]
+        self.push_screen(HelpScreen(t("Keyboard shortcuts", "快捷键"), sections,
+                                    t("↑↓ scroll   PgUp/PgDn page   Esc close", "↑↓ 滚动   PgUp/PgDn 翻页   Esc 关闭")))
+
+    def action_leader(self) -> None:
+        if len(self.screen_stack) > 1 or not self.state:
+            return
+        if self.focused is self.composer and not self.composer.selection.is_empty:
+            # With text selected, ctrl+x keeps its editing meaning.
+            self.composer.action_cut()
+            return
+        self.prompt.dismiss_choices()
+        keys = [(key, name, self.t(COMMANDS[name].english, COMMANDS[name].chinese)) for key, name in LEADER_KEYS]
+        self.push_screen(LeaderScreen("ctrl+x", keys), lambda name: self.command(name) if name else None)
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action in {"scroll_transcript", "transcript_edge", "leader"}:
+            if len(self.screen_stack) > 1 or not self.default_screen_ready:
+                return False
+            if action != "leader" and (self.open_review is not None and (
+                    self.screen.has_class("review-only") or self.review in getattr(self.focused, "ancestors_with_self", []))):
+                return False
+        return True
+
+    def action_scroll_transcript(self, direction: int) -> None:
+        self.log_view.scroll_relative(y=direction * max(1, self.log_view.size.height // 2), animate=False)
+
+    def action_transcript_edge(self, edge: str) -> None:
+        if edge == "home":
+            if self.state.get("has_older"):
+                self.move_to_page("first")
+            else:
+                self.log_view.scroll_home(animate=False)
+        elif self.state.get("has_newer"):
+            self.move_to_page("latest")
+        else:
+            self.log_view.scroll_end(animate=False)
+
+    def move_to_page(self, direction: str) -> None:
+        scroll = self.log_view.scroll_end if direction in {"older", "latest"} else self.log_view.scroll_home
+        self.mutate(self.controller.page_history, direction,
+                    after=lambda: self.call_after_refresh(scroll, animate=False, immediate=True))
+
+    def interrupt_armed(self) -> bool:
+        return (self.interrupt_armed_at is not None
+                and time.monotonic() - self.interrupt_armed_at < _INTERRUPT_WINDOW_S)
+
+    def action_escape(self) -> None:
+        if self.open_review is not None:
+            self.action_close_diff()
+        elif self.state.get("busy") and (turn_id := self.state.get("active_turn_id")):
+            if self.interrupt_armed():
+                self.interrupt_armed_at = None
+                self.stop_turn(turn_id)
+            else:
+                self.interrupt_armed_at = time.monotonic()
+            self.update_footer()
+        elif self.focused is not self.composer:
+            self.composer.focus()
+
+    def action_help_quit(self) -> None:
+        if not self.default_screen_ready or self.composer.text:
+            return
+        now = time.monotonic()
+        if self.quit_armed_at is not None and now - self.quit_armed_at < _QUIT_WINDOW_S:
+            self.exit()
+            return
+        self.quit_armed_at = now
+        self.notify(self.t("Press ctrl+c again to quit", "再按一次 ctrl+c 退出"), timeout=_QUIT_WINDOW_S)
 
     def command(self, text: str) -> None:
         parts = text.split(maxsplit=1)
@@ -600,21 +919,34 @@ class WorkbenchApp(App[None]):
         elif name == "/permissions":
             self.permissions()
         elif name == "/stop":
-            self.stop_turn()
+            if turn_id := self.state.get("active_turn_id"):
+                self.stop_turn(turn_id)
         elif name == "/retry":
             self.mutate(self.controller.retry)
+        elif name == "/themes":
+            self.themes()
+        elif name == "/sidebar":
+            self.sidebar_enabled = not self.sidebar_enabled
+            self.apply_layout(self.size.width)
+            if self.size.width < _SIDEBAR_MIN_WIDTH:
+                self.notify(self.t("The sidebar needs a terminal wider than 120 columns.",
+                                   "终端宽度超过 120 列时才显示侧栏。"))
+        elif name == "/help":
+            self.action_help()
         elif name == "/quit":
             self.exit()
         else:
             self.action_commands()
 
     @work
-    async def stop_turn(self) -> None:
+    async def stop_turn(self, turn_id: str) -> None:
         try:
-            await self.call(self.controller.stop)
+            await self.call(self.controller.stop, turn_id)
             await self.refresh_view()
         except Exception as exc:
             self.show_problem(exc)
+
+    # -- Review -------------------------------------------------------------------------------
 
     def choose_diff(self, key: str = "") -> None:
         choices = [Choice("workspace", self.t("Current workspace", "当前工作区"))]
@@ -649,15 +981,8 @@ class WorkbenchApp(App[None]):
         self.open_review = scope_key
         self.review.display = True
         self.prompt.dismiss_choices()
-        self.set_review_layout(self.size.width)
+        self.apply_layout(self.size.width)
         self.review.choices.focus()
-
-    def set_review_layout(self, width: int) -> None:
-        self.screen_stack[0].set_class(self.open_review is not None and width < 100, "review-only")
-
-    def on_resize(self, event: events.Resize) -> None:
-        if self.default_screen_ready:
-            self.set_review_layout(event.size.width)
 
     def action_close_diff(self) -> None:
         self.review_epoch += 1
@@ -666,36 +991,35 @@ class WorkbenchApp(App[None]):
         if self.default_screen_ready:
             self.review.display = False
             self.review.clear_document()
-            self.set_review_layout(self.size.width)
+            self.apply_layout(self.size.width)
             if was_open and len(self.screen_stack) == 1:
                 self.composer.focus()
+
+    # -- Mouse --------------------------------------------------------------------------------
 
     @on(Button.Pressed, "#older")
     @on(Button.Pressed, "#newer")
     def change_page(self, event: Button.Pressed) -> None:
         direction = event.button.id
         if direction in {"older", "newer"}:
-            scroll = self.log_view.scroll_end if direction == "older" else self.log_view.scroll_home
-            self.mutate(self.controller.page_history, direction,
-                        after=lambda: self.call_after_refresh(scroll, animate=False, immediate=True))
+            self.move_to_page(direction)
 
     @on(Button.Pressed, ".turn-diff")
     def click_turn(self, event: Button.Pressed) -> None:
         assert isinstance(event.button, TurnDiff)
         self.load_diff(event.button.turn_id)
 
+    @on(Sidebar.OpenTurn)
+    def sidebar_turn(self, event: Sidebar.OpenTurn) -> None:
+        self.ensure_trust(lambda: self.load_diff(event.turn_id))
+
+    @on(Button.Pressed, "#jump-latest")
+    def jump_latest(self) -> None:
+        self.action_transcript_edge("end")
+
     @on(Button.Pressed, "#permissions")
     def click_permissions(self) -> None:
         self.permissions()
-
-    @on(Button.Pressed, "#sessions")
-    def click_sessions(self) -> None:
-        self.action_sessions()
-
-    @on(Button.Pressed, "#diff")
-    def click_diff(self) -> None:
-        if self.state:
-            self.command("/diff")
 
     @on(Button.Pressed, "#refresh-review")
     def refresh_workspace_diff(self) -> None:
@@ -705,3 +1029,9 @@ class WorkbenchApp(App[None]):
     @on(Button.Pressed, "#review-close")
     def close_review(self) -> None:
         self.action_close_diff()
+
+
+def _version() -> str:
+    from agent_libos import __version__
+
+    return __version__

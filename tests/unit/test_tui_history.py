@@ -344,3 +344,28 @@ def test_poll_visits_only_visible_page_and_session_titles_are_on_demand(
         bench.close()
         history.close()
         assert runtime.shutdown(actor="tests", reason="page-test")["ok"]
+
+
+def test_theme_preference_is_a_per_project_setting(tmp_path: Path) -> None:
+    work, other = tmp_path / "repo", tmp_path / "other"
+    work.mkdir()
+    other.mkdir()
+    state = tmp_path / "private"
+    db = project_runtime_path(work, state_dir=state)
+    history = History(work, db, state_dir=state)
+    try:
+        assert history.theme is None
+        history.set_theme("nord")
+        history.set_theme("dracula")
+    finally:
+        history.close()
+    history = History(work, db, state_dir=state)
+    try:
+        assert history.theme == "dracula"
+    finally:
+        history.close()
+    separate = History(other, project_runtime_path(other, state_dir=state), state_dir=state)
+    try:
+        assert separate.theme is None
+    finally:
+        separate.close()

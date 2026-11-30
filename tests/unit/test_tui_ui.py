@@ -2,58 +2,22 @@
 from __future__ import annotations
 
 import asyncio
-from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import time
 from unittest.mock import patch
 
 import pytest
 from textual import events
-from textual.widgets import Collapsible, Static
+from textual.widgets import Collapsible, OptionList, Static
 
-from agent_libos.api.tui.app import Activity, Approval, WorkbenchApp
-from agent_libos.api.tui.ui_dialogs import Picker
+from agent_libos.api.tui.app import Activity, Approval, WorkbenchApp, _relative_time
+from agent_libos.api.tui.ui_chrome import Sidebar
+from agent_libos.api.tui.ui_dialogs import HelpScreen, LeaderScreen, Picker
+from agent_libos.api.tui.ui_labels import state_label
+from agent_libos.api.tui.ui_transcript import CommandBlock, TurnFooter
 from agent_libos.config import DEFAULT_CONFIG
-
-
-class WorkbenchFixture:
-    config = DEFAULT_CONFIG
-
-    def __init__(self) -> None:
-        self.state = {
-            "project": "/tmp/示例", "trusted": True, "model": "local", "status": "ready",
-            "session_id": "one", "sessions": [{"id": "one", "title": "First"}],
-            "models": [{"id": "local", "label": "Local", "missing_env": "TEST_KEY"}],
-            "items": [], "requests": [], "turns": [],
-        }
-        self.sent: list[tuple[str, str]] = []
-        self.decisions: list[tuple[str, str, str]] = []
-
-    def snapshot(self):
-        return deepcopy(self.state)
-
-    def submit(self, text: str, *, request_id: str) -> None:
-        self.sent.append((text, request_id))
-        self.state["items"].append({"id": "u", "kind": "user", "text": text})
-        self.state["items"].append({"id": "t", "kind": "tool", "title": "read_file", "text": "file read"})
-
-    def set_trust(self, enabled: bool) -> None:
-        self.state["trusted"] = enabled
-
-    def files(self, query: str):
-        return [p for p in ["src/parser.py", "src/中文 file.py"] if query in p]
-
-    def diff(self, scope: str, turn_id: str | None = None) -> str:
-        return f"{scope} {turn_id}\n+new\n-old"
-
-    def respond(self, request_id: str, choice: str, answer: str) -> None:
-        self.decisions.append((request_id, choice, answer))
-        self.state["requests"] = []
-
-    def session_choices(self):
-        return self.state["sessions"]
-
-    def select_session(self, session_id: str) -> None:
-        self.state["session_id"] = session_id
+from tests.support.tui import WorkbenchFixture
 
 
 def test_poll_timer_uses_host_interval() -> None:
@@ -170,7 +134,8 @@ def test_diff_moves_from_split_view_to_fullscreen_and_drafts_follow_sessions() -
             await pilot.pause()
             assert app.state["session_id"] == "two"
             assert app.composer.text == ""
-            await pilot.press("ctrl+o", "enter")
+            # The session list opens on the current session.
+            await pilot.press("ctrl+o", "up", "enter")
             await pilot.pause()
             assert app.composer.text == "draft in first"
             app.command("/diff")
@@ -388,16 +353,17 @@ def test_consecutive_activity_is_compact_and_stays_open_as_the_turn_progresses()
             group = app.query_one(Activity)
             assert group.collapsed
             assert group.size.height == 1
-            assert "2 steps   read_file  ·  running" == group.title.plain
+            # A running group leads with a spinner frame and names what is running.
+            assert group.title.plain[1:] == " Running Read file…  ·  1 model call"
             group.collapsed = False
             bench.state["items"][-1]["text"] = "succeeded"
             bench.state["items"].append({"id": "w", "kind": "tool", "title": "write_file",
                                           "text": "waiting", "turn_id": "t1"})
             await app.refresh_view()
             assert app.query_one(Activity) is group and not group.collapsed
-            assert str(group.detail.content).splitlines() == [
-                "Model request  ·  succeeded", "read_file  ·  succeeded", "write_file  ·  waiting",
-            ]
+            lines = str(group.detail.content).splitlines()
+            assert lines[:2] == ["  ◇ Model request", "  • Read file"]
+            assert lines[2][3:] == " Write file  ·  Waiting"
             bench.state["items"].extend([
                 {"id": "a", "kind": "assistant", "text": "Done", "turn_id": "t1"},
                 {"id": "e", "kind": "tool", "title": "process_exit", "text": "succeeded", "turn_id": "t1"},
@@ -455,12 +421,13 @@ def test_detail_read_refused_during_expand_or_refresh_keeps_workbench_usable() -
             activity = app.query_one(Activity)
             activity.collapsed = False
             await pilot.pause()
-            assert activity.results == {"first": "Tool result unavailable"}
+            assert {key: text.plain.strip() for key, text in activity.results.items()} == {
+                "first": "Tool result unavailable"}
             bench.state["items"].append(dict(step, id="next"))
             await app.refresh_view()
             await app.workers.wait_for_complete()
             assert opened == ["first", "next"]
-            assert activity.results["next"] == "Tool result unavailable"
+            assert activity.results["next"].plain.strip() == "Tool result unavailable"
             assert "private" not in str(activity.detail.content)
             app.composer.focus()
             await pilot.press("a")
@@ -628,7 +595,8 @@ def test_changed_earlier_row_preserves_later_markdown_widget_and_docked_decision
                                     "choices": [{"id": "reject", "label": "Reject"}]}]
         app = WorkbenchApp(bench, language="en")
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await app.wait_for_refresh()
             last = app.row_widgets[-1]
             assert "• item" in last.query(Static).last().content.plain
             app.log_view.scroll_home(animate=False, immediate=True)
@@ -636,6 +604,7 @@ def test_changed_earlier_row_preserves_later_markdown_widget_and_docked_decision
             assert 0 < app.decision_dock.region.height <= 8
             bench.state["items"][0]["text"] = "Updated"
             await app.refresh_view()
+            await app.wait_for_refresh()
             assert app.row_widgets[-1] is last
             assert app.log_view.scroll_y == 0
             anchor = app.row_widgets[5]
@@ -643,7 +612,7 @@ def test_changed_earlier_row_preserves_later_markdown_widget_and_docked_decision
             app.log_view.scroll_to(y=top, animate=False, immediate=True)
             bench.state["items"][0]["text"] = "A longer update\n" * 6
             await app.refresh_view()
-            await pilot.pause()
+            await app.wait_for_refresh()
             assert app.log_view.scroll_y == anchor.virtual_region.y
             button = next(iter(app.query_one(Approval).actions))
             button.focus()
@@ -686,5 +655,352 @@ def test_denied_file_presentation_removes_previous_review_and_hides_provider_det
                 assert not app.review.display and app.review.document is None
                 assert not app.review.patch.content and app.review.choices.option_count == 0
                 assert all("private-patch" not in note.message for note in app._notifications)
+
+    asyncio.run(scenario())
+
+
+def test_leader_key_runs_the_next_letter_and_any_other_key_cancels() -> None:
+    async def scenario():
+        bench = WorkbenchFixture()
+        bench.state["sessions"].append({"id": "two", "title": "Second"})
+        created = []
+        bench.new_session = lambda: created.append(True)
+        app = WorkbenchApp(bench, language="en")
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            await pilot.press("ctrl+x")
+            assert isinstance(app.screen, LeaderScreen)
+            await pilot.press("n")
+            await app.workers.wait_for_complete()
+            assert created == [True] and len(app.screen_stack) == 1
+            await pilot.press("ctrl+x", "z")
+            await pilot.pause()
+            # The cancelling key is consumed, not typed into the composer.
+            assert len(app.screen_stack) == 1 and created == [True] and app.composer.text == ""
+            await pilot.press("ctrl+x", "l")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, Picker)
+            assert [choice.key for choice in app.screen.matches] == ["one", "two"]
+            await pilot.press("escape", "f1")
+            assert isinstance(app.screen, HelpScreen)
+            await pilot.press("escape")
+            assert len(app.screen_stack) == 1
+            app.composer.load_text("keep cut")
+            app.composer.select_all()
+            await pilot.press("ctrl+x")
+            assert len(app.screen_stack) == 1 and app.composer.text == ""
+            results = []
+            app.push_screen(LeaderScreen("ctrl+x", [("n", "/new", "New session")], timeout=0.05), results.append)
+            await pilot.pause(0.3)
+            assert results == [None] and len(app.screen_stack) == 1
+
+    asyncio.run(scenario())
+
+
+def test_escape_twice_interrupts_a_running_turn() -> None:
+    async def scenario():
+        bench = WorkbenchFixture()
+        bench.state.update(busy=True, active_turn_id="turn-a")
+        stops = []
+        bench.stop = stops.append
+        app = WorkbenchApp(bench, language="en")
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            assert app.activity.display and "esc interrupt" in str(app.activity.content)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not stops and "esc again to interrupt" in str(app.activity.content)
+            await pilot.press("escape")
+            await app.workers.wait_for_complete()
+            assert stops == ["turn-a"]
+            # A first press outside the window does not combine with a later one.
+            app.interrupt_armed_at = time.monotonic() - 60
+            await pilot.press("escape")
+            await app.workers.wait_for_complete()
+            assert stops == ["turn-a"]
+            # The outstanding first press cannot carry across a session or turn switch.
+            for session, turn in [("two", "turn-b"), ("two", "turn-c")]:
+                bench.state.update(session_id=session, active_turn_id=turn)
+                await app.refresh_view()
+                await pilot.press("escape")
+                await app.workers.wait_for_complete()
+                assert stops == ["turn-a"]
+            await pilot.press("escape")
+            await app.workers.wait_for_complete()
+            assert stops == ["turn-a", "turn-c"]
+            bench.state["busy"] = False
+            await app.refresh_view()
+            await pilot.press("escape", "escape")
+            await app.workers.wait_for_complete()
+            assert stops == ["turn-a", "turn-c"] and not app.activity.display and app.trust_button.display
+
+    asyncio.run(scenario())
+
+
+def test_ctrl_c_clears_the_draft_and_quits_only_when_pressed_twice() -> None:
+    async def scenario():
+        app = WorkbenchApp(WorkbenchFixture(), language="en")
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app.composer.load_text("draft")
+            with patch.object(app, "exit") as exit_app:
+                await pilot.press("ctrl+c")
+                assert app.composer.text == "" and not exit_app.called
+                await pilot.press("ctrl+c")
+                assert not exit_app.called
+                await pilot.press("ctrl+c")
+                exit_app.assert_called_once()
+
+    asyncio.run(scenario())
+
+
+def test_command_palette_groups_suggestions_and_ranks_typed_queries() -> None:
+    async def scenario():
+        app = WorkbenchApp(WorkbenchFixture(), language="en")
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            await pilot.press("ctrl+p")
+            picker = app.screen
+            assert isinstance(picker, Picker)
+            assert picker.rows[0] is None and picker.matches[0].key == "/new"
+            assert picker.matches[0].hint == "ctrl+x n"
+            assert picker.query_one(OptionList).highlighted == 1
+            await pilot.press(*"them")
+            assert picker.matches[0].key == "/themes" and None not in picker.rows
+            assert len({choice.key for choice in picker.matches}) == len(picker.matches)
+            await pilot.press(*"zzz")
+            assert not picker.matches and picker.query_one("#picker-empty").display
+
+    asyncio.run(scenario())
+
+
+def test_theme_picker_previews_reverts_and_remembers_the_choice() -> None:
+    async def scenario():
+        bench = WorkbenchFixture()
+        saved = []
+        bench.set_theme = saved.append
+        app = WorkbenchApp(bench, language="en")
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            original = app.theme
+            app.command("/themes")
+            await pilot.pause()
+            await pilot.press("down")
+            assert app.theme != original
+            await pilot.press("escape")
+            assert app.theme == original and not saved
+            app.command("/themes")
+            await pilot.pause()
+            await pilot.press(*"nord", "enter")
+            await app.workers.wait_for_complete()
+            assert app.theme == "nord" and saved == ["nord"]
+            bench.state["theme"] = "dracula"
+            await app.refresh_view()
+            assert app.theme == "dracula"
+            bench.state["theme"] = "not-a-textual-theme"
+            await app.refresh_view()
+            assert app.theme == "dracula"
+
+    asyncio.run(scenario())
+
+
+def test_sidebar_shows_session_context_only_on_wide_terminals() -> None:
+    async def scenario():
+        bench = WorkbenchFixture()
+        bench.state.update(has_history=True, title="Fix the parser\x1b[31m", usage={"tokens": 12345, "calls": 3},
+                           turns=[{"id": "t1", "title": "Turn 1 · exited"}],
+                           items=[{"id": "u", "kind": "user", "text": "Fix the parser", "turn_id": "t1"}])
+        app = WorkbenchApp(bench, language="en")
+        async with app.run_test(size=(140, 32)) as pilot:
+            await pilot.pause()
+            sidebar = app.query_one(Sidebar)
+            assert sidebar.display
+            assert str(sidebar.heading.content) == r"Fix the parser\x1b[31m"
+            assert "12.3K tokens · 3 calls" in str(sidebar.context.content)
+            assert "tokens" not in str(app.hint.content)
+            app.command("/sidebar")
+            await pilot.pause()
+            assert not sidebar.display and "12.3K tokens" in str(app.hint.content)
+            app.command("/sidebar")
+            await pilot.resize_terminal(100, 30)
+            await pilot.pause()
+            assert not sidebar.display
+            await pilot.resize_terminal(140, 32)
+            await pilot.pause()
+            assert sidebar.display
+            sidebar.turns.highlighted = 0
+            sidebar.turns.action_select()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.review.display and app.open_review == ("turn", "t1") and not sidebar.display
+
+    asyncio.run(scenario())
+
+
+def test_long_command_output_shows_its_tail_until_expanded() -> None:
+    async def scenario():
+        bench = WorkbenchFixture()
+        output = "\n".join(f"line {i}" for i in range(20))
+        command = {"id": "c", "kind": "command", "title": "succeeded",
+                   "text": f"$ pytest -q\ncwd: .  exit: 1\n{output}"}
+        bench.state.update(has_history=True, items=[command])
+        app = WorkbenchApp(bench, language="en")
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause()
+            block = app.query_one(CommandBlock)
+            assert str(block.head.content) == "✗ $ pytest -q  ·  exit 1"
+            body = str(block.body.content).splitlines()
+            assert body[0] == "(13 earlier lines · enter to expand)" and body[1:] == [f"line {i}" for i in range(12, 20)]
+            block.focus()
+            await pilot.press("enter")
+            assert str(block.body.content).splitlines()[0] == "cwd: .  exit: 1"
+            bench.state["items"][0] = dict(command, text=command["text"] + "\nline 20")
+            await app.refresh_view()
+            assert app.query_one(CommandBlock) is block and block.expanded
+            assert str(block.body.content).splitlines()[-1] == "line 20"
+
+    asyncio.run(scenario())
+
+
+def test_turn_footer_updates_in_place_and_attention_states_raise_a_notice() -> None:
+    async def scenario():
+        bench = WorkbenchFixture()
+        bench.state.update(has_history=True, items=[
+            {"id": "state:t1", "kind": "status", "turn_id": "t1", "title": "", "text": "Turn 1 · running"}])
+        app = WorkbenchApp(bench, language="en")
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            footer = app.query_one(TurnFooter)
+            assert not app.notice.display
+            bench.state["items"][0]["text"] = "Turn 1 · failed"
+            bench.state["status"] = "Model request interrupted · /retry to continue this turn"
+            await app.refresh_view()
+            assert app.query_one(TurnFooter) is footer and footer.has_class("-failed")
+            assert str(footer.content) == "✗ " + state_label("Turn 1 · failed", False)
+            assert app.notice.display and "/retry" in str(app.notice.content)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("language", "ask_label"), [("en", "Ask each time"), ("zh", "每次询问")])
+def test_permission_buttons_move_with_arrow_keys_and_detail_stays_literal(language: str, ask_label: str) -> None:
+    async def scenario():
+        bench = WorkbenchFixture()
+        detail = '{"argv": ["echo", "[link=x]y[/link]\\u001b"]}'
+        bench.state["requests"] = [{
+            "id": "r", "prompt": "Run [b]this[/b]?", "detail": detail,
+            "choices": [{"id": "ask_each_time", "label": "Ask each time"}, {"id": "reject", "label": "Reject"}]}]
+        app = WorkbenchApp(bench, language=language)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            card = app.query_one(Approval)
+            rendered = " ".join(str(widget.content) for widget in card.query(Static))
+            assert "Run [b]this[/b]?" in rendered and "[link=x]y[/link]" in rendered
+            preview = card.query_one(".approval-detail", Static).content
+            assert preview.plain == detail and preview.spans
+            ask, reject = list(card.actions)
+            assert ask.label.plain == ask_label
+            ask.focus()
+            await pilot.press("right")
+            assert app.focused is reject
+            await pilot.press("right")
+            assert app.focused is ask
+            await pilot.press("left")
+            assert app.focused is reject
+            await pilot.press("left", "enter")
+            await app.workers.wait_for_complete()
+            assert bench.decisions == [("r", "ask_each_time", "")]
+
+    asyncio.run(scenario())
+
+
+def test_page_keys_scroll_the_transcript_from_the_composer_and_jump_returns_to_latest() -> None:
+    async def scenario():
+        bench = WorkbenchFixture()
+        bench.state["items"] = [{"id": str(i), "kind": "assistant", "text": f"Line {i}"} for i in range(40)]
+        app = WorkbenchApp(bench, language="en")
+        async with app.run_test(size=(80, 24)) as pilot:
+            await app.workers.wait_for_complete()
+            await app.wait_for_refresh()
+            assert app.focused is app.composer and app.log_view.is_vertical_scroll_end
+            assert not app.jump_row.display
+            await pilot.press("pageup")
+            await app.wait_for_refresh()
+            assert not app.log_view.is_vertical_scroll_end and app.jump_row.display
+            assert app.focused is app.composer
+            await pilot.press("ctrl+home")
+            await app.wait_for_refresh()
+            assert app.log_view.scroll_y == 0
+            await pilot.click("#jump-latest")
+            await app.wait_for_refresh()
+            assert app.log_view.is_vertical_scroll_end and not app.jump_row.display
+
+    asyncio.run(scenario())
+
+
+def test_session_ages_group_by_local_day() -> None:
+    now = datetime.now(timezone.utc)
+    assert _relative_time(now.isoformat(), False) == ("Today", "just now")
+    assert _relative_time(now.isoformat(), True) == ("今天", "刚刚")
+    older = now - timedelta(days=3)
+    assert _relative_time(older.isoformat(), False) == (older.astimezone().strftime("%Y-%m-%d"), "3d ago")
+    assert _relative_time("not a time", False) == ("", "")
+
+
+
+def test_untrusted_state_stays_visible_beside_a_long_project_path() -> None:
+    from agent_libos.api.tui.ui_chrome import display_path
+
+    assert display_path("/a/very/long/path/to/project", limit=12) == "…/to/project"
+    assert display_path("/tmp/示例/项目", limit=8) == "…例/项目"  # wide characters count as two cells
+
+    async def scenario():
+        bench = WorkbenchFixture()
+        bench.state.update(trusted=False, project="/tmp/" + "deeply-nested/" * 12 + "project")
+        app = WorkbenchApp(bench, language="en")
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            label = app.trust_button.label
+            plain = label.plain if hasattr(label, "plain") else str(label)
+            assert plain.startswith("○ Untrusted project  …") and plain.endswith("/project")
+            assert app.trust_button.region.width >= len(plain) and app.trust_button.region.right <= 80
+
+    asyncio.run(scenario())
+
+
+def test_polling_and_theme_preview_update_the_transcript_behind_dialogs() -> None:
+    from agent_libos.api.tui.ui_transcript import AgentMessage
+
+    async def scenario():
+        bench = WorkbenchFixture()
+        bench.state.update(has_history=True, items=[{"id": "a", "kind": "assistant", "text": "```python\nx = 1\n```"}])
+        app = WorkbenchApp(bench, language="en")
+        async with app.run_test(size=(140, 32)) as pilot:
+            await pilot.pause()
+            message = app.query_one(AgentMessage)
+            before = message.code_background
+            app.command("/themes")
+            await pilot.pause()
+            await pilot.press(*"nord")
+            await pilot.pause()
+            assert app.theme == "nord" and message.code_background != before
+            bench.state["items"].append({"id": "b", "kind": "assistant", "text": "More"})
+            bench.state["usage"] = {"tokens": 10, "calls": 1}
+            await app.refresh_view()
+            await pilot.pause()
+            assert len(app.row_widgets) == 2 and app.sidebar.display
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.theme != "nord" and message.code_background == before
+            for theme in ("ansi-dark", "ansi-light"):
+                app.command("/themes")
+                await pilot.pause()
+                await pilot.press(*theme)
+                await pilot.pause()
+                assert app.theme == theme and "x = 1" in str(message.body.content)
+                await pilot.press("escape")
+                await pilot.pause()
+                assert message.code_background == before
 
     asyncio.run(scenario())

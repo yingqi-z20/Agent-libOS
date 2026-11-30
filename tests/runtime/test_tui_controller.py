@@ -13,7 +13,8 @@ from agent_libos.api.tui.controller import Workbench
 from agent_libos.api.tui.errors import SubmissionNotStarted, WorkbenchInputError
 from agent_libos.api.tui.history import History
 from agent_libos.config import DEFAULT_CONFIG
-from agent_libos.models import ProcessSignal, ProcessStatus
+from agent_libos.models import DataFlowOutcome, EventType, ProcessSignal, ProcessStatus
+from agent_libos.models.process import ResourceUsage
 from agent_libos.models.exceptions import ProcessError, ProcessMessageWaitRequired, ProcessWaitRequired
 from agent_libos.substrate import LocalResourceProviderSubstrate
 from tests.providers.test_tui_workbench import _workbench
@@ -55,6 +56,32 @@ def test_queue_dedup_and_stop_are_scoped_to_admitted_turn(
             bench.stop()
             assert history.get_turn(turn_id).status == "killed"
             assert rt.process.get(foreign).status == ProcessStatus.RUNNABLE
+        finally:
+            bench.close()
+
+
+def test_stale_stop_never_cancels_another_session_or_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with _runtime(tmp_path) as (rt, history):
+        bench = Workbench(rt, history)
+        try:
+            bench.set_trust(True)
+            monkeypatch.setattr(bench, "_schedule", lambda _turn: None)
+            first = bench.submit("First session")
+            assert bench.snapshot()["active_turn_id"] == first
+            bench.new_session()
+            second = bench.submit("Second session")
+            pid = history.get_turn(second).pid
+            bench.stop(first)
+            assert rt.process.get(pid).status == ProcessStatus.RUNNABLE
+            assert not any(event.type == EventType.PROCESS_SIGNAL and event.payload.get("signal") == "cancel"
+                           for event in rt.events.list(target=pid))
+            bench.stop(second)
+            assert bench.snapshot()["active_turn_id"] is None
+            assert any(record.action == "process.signal" and record.decision.get("signal") == "cancel"
+                       for record in rt.audit.trace(target=f"process:{pid}"))
+            successor = bench.submit("/restart Start again")
+            bench.stop(second)
+            assert rt.process.get(history.get_turn(successor).pid).status == ProcessStatus.RUNNABLE
         finally:
             bench.close()
 
@@ -483,5 +510,54 @@ def test_switching_sessions_invalidates_previous_approval_card(
             current_card = bench.snapshot()["requests"][0]["id"]
             bench.respond(current_card, "answer", "first session")
             assert rt.human.get(request_id).decision["answer"] == "first session"
+        finally:
+            bench.close()
+
+
+def test_snapshot_title_and_usage_follow_trust_and_the_terminal_sink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _runtime(tmp_path) as (rt, history):
+        bench = Workbench(rt, history)
+        try:
+            empty = bench.snapshot()
+            assert empty["title"] is None and empty["usage"] is None and empty["theme"] is None
+            bench.set_trust(True)
+            monkeypatch.setattr(bench, "_schedule", lambda _turn: None)
+            turn = bench.submit("Fix the parser\nand add a regression test", request_id="first")
+            pid = history.get_turn(turn).pid
+            child = rt.process.spawn_child(pid, "helper")
+            rt.resources.charge(pid, ResourceUsage(llm_calls=2, llm_total_tokens=1200), source="test")
+            rt.resources.charge(child, ResourceUsage(llm_calls=1, llm_total_tokens=300), source="test")
+            state = bench.snapshot()
+            assert state["title"] == "Fix the parser"
+            assert state["usage"] == {"calls": 3, "tokens": 1500}
+            assert bench.session_choices() == [{
+                "id": state["session_id"], "title": "Fix the parser",
+                "created_at": history.active_session().created_at, "current": True,
+            }]
+            # A title is shown only when the terminal Sink may receive the first input as-is.
+            monkeypatch.setattr(bench, "_classify", lambda **_: DataFlowOutcome.RELEASE_REQUIRED)
+            assert bench.snapshot()["title"] is None
+            assert bench.session_choices()[0]["title"] != "Fix the parser"
+            monkeypatch.undo()
+            bench.set_trust(False)
+            hidden = bench.snapshot()
+            assert hidden["title"] is None and hidden["usage"] is None
+            assert "Fix the parser" not in str(hidden) and "Fix the parser" not in str(bench.session_choices())
+        finally:
+            bench.close()
+
+
+@pytest.mark.parametrize("name", ["", "Nord", "../nord", "nord theme", "-nord", "n" * 65, None])
+def test_theme_names_are_validated_before_they_are_remembered(tmp_path: Path, name) -> None:
+    with _runtime(tmp_path) as (rt, history):
+        bench = Workbench(rt, history)
+        try:
+            with pytest.raises(WorkbenchInputError, match="Unknown theme"):
+                bench.set_theme(name)
+            assert bench.snapshot()["theme"] is None
+            bench.set_theme("rose-pine-moon")
+            assert bench.snapshot()["theme"] == "rose-pine-moon"
         finally:
             bench.close()

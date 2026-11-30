@@ -436,6 +436,7 @@ class GuiDefaults:
     tui_poll_interval_s: StrictFloat = 0.65
     tui_history_page_size: StrictInt = 8
     tui_input_history_limit: StrictInt = 50
+    tui_theme: StrictStr = "textual-dark"
 
 
 @dataclass(frozen=True, config=_PYDANTIC_CONFIG)
@@ -1703,6 +1704,9 @@ def _validate_mcp_config(mcp: McpDefaults) -> None:
     )
 
 
+TUI_THEME_PATTERN: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+
+
 def _validate_gui_config(gui: GuiDefaults) -> None:
     for name in (
         "event_buffer_limit",
@@ -1722,6 +1726,8 @@ def _validate_gui_config(gui: GuiDefaults) -> None:
         "tui_input_history_limit",
     ):
         _positive(f"gui.{name}", getattr(gui, name))
+    if not TUI_THEME_PATTERN.fullmatch(gui.tui_theme):
+        raise ValueError("gui.tui_theme must be a lowercase theme name such as 'textual-dark'")
     _nonnegative("gui.scheduler_shutdown_join_timeout_s", gui.scheduler_shutdown_join_timeout_s)
     _nonnegative("gui.http_shutdown_delay_s", gui.http_shutdown_delay_s)
     _nonnegative("gui.object_task_wait_default_timeout_s", gui.object_task_wait_default_timeout_s)

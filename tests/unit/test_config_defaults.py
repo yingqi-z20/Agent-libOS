@@ -67,6 +67,12 @@ class TestConfigDefaults:
         with pytest.raises(PydanticValidationError, match=name):
             AgentLibOSConfig(gui=replace(DEFAULT_CONFIG.gui, **{name: value}))
 
+    @pytest.mark.parametrize("value", ["", "Textual-Dark", "../dark", "dark theme", "-dark", "d" * 65])
+    def test_tui_theme_must_be_a_lowercase_theme_name(self, value) -> None:
+        assert DEFAULT_CONFIG.gui.tui_theme == "textual-dark"
+        with pytest.raises(PydanticValidationError, match="tui_theme"):
+            AgentLibOSConfig(gui=replace(DEFAULT_CONFIG.gui, tui_theme=value))
+
     def test_jit_validation_default_allows_cold_deno_startup(self) -> None:
         assert DEFAULT_CONFIG.tools.jit_validation_timeout_s == 15.0
 

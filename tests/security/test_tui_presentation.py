@@ -273,6 +273,34 @@ def test_assistant_markdown_decodes_only_to_inert_terminal_text() -> None:
     assert any(code <= span.start < span.end <= len(result) for span in result.spans)
 
 
+def test_assistant_markdown_code_panels_and_quotes_stay_inert() -> None:
+    from io import StringIO
+    from rich.console import Console
+    from agent_libos.api.tui.ui_markdown import assistant_markdown
+
+    source = ("Before\n\n>\n\n> quoted [b]markup[/b] \x1b]8;;https://example.invalid\x07link &#x202e;\n> second line\n\n"
+              "```diff\n+ added \x1b[2J\n- removed \u202e &#x202e;\n```\n\nAfter")
+    plain = assistant_markdown(source).plain
+    panel = assistant_markdown(source, code_background="#1e1e1e")
+    assert plain.startswith("Before\n\n▎\n\n▎ quoted [b]markup[/b]") and "▎ second line" in plain
+    assert r"\x1b]8;;" in plain and r"\x1b[2J" in plain and "\x1b" not in plain
+    assert "\u202e" not in panel.plain and panel.plain.count(r"\u202e") == 2 and "removed" in panel.plain
+    assert "&#x202e;" in panel.plain  # fenced code is never entity-decoded
+    assert panel.plain == plain
+    buffer = StringIO()
+    Console(file=buffer, force_terminal=True, color_system="truecolor").print(panel)
+    assert "\x1b]" not in buffer.getvalue() and "\x1b[2J" not in buffer.getvalue()
+
+
+def test_code_panel_preserves_short_lines_next_to_a_long_line() -> None:
+    from agent_libos.api.tui.ui_markdown import assistant_markdown
+
+    code = "\n".join(["x" * 2048, *["short"] * 100])
+    panel = assistant_markdown(f"```\n{code}\n```", code_background="#1e1e1e")
+    assert panel.plain == code
+    assert any(span.style == "on #1e1e1e" for span in panel.spans)
+
+
 def test_tool_card_snapshot_requires_publication_and_rechecks_current_sink():
     with workspace_runtime() as (runtime, _):
         pid = runtime.process.spawn(goal="inspect a tool result")
