@@ -14,6 +14,7 @@ from typing import Any
 
 from agent_libos.config import DEFAULT_CONFIG
 from agent_libos.models import (
+    ChildProcessWait,
     FailedProcessOutcome,
     ProcessExecutionToken,
     ProcessStatus,
@@ -32,6 +33,7 @@ from agent_libos.utils.public_errors import (
 
 
 Quantum = Callable[[str], Any | Awaitable[Any]]
+PidScope = Iterable[str] | Callable[[], Iterable[str]]
 _SCHEDULER_DEFAULTS = DEFAULT_CONFIG.scheduler
 _ACTIVE_QUANTUM: contextvars.ContextVar[tuple[int, str] | None] = contextvars.ContextVar(
     "agent_libos_active_scheduler_quantum",
@@ -173,9 +175,9 @@ class AsyncProcessScheduler:
         max_quanta: int | None = _SCHEDULER_DEFAULTS.max_quanta,
         *,
         cancel_inflight_on_budget_exhaustion: bool = True,
-        pids: Iterable[str] | None = None,
+        pids: PidScope | None = None,
     ) -> list[Any]:
-        selected_pids = self._normalize_pid_scope(pids)
+        selected_pids = pids if callable(pids) else self._normalize_pid_scope(pids)
         self.validate_run_controls(
             max_quanta=max_quanta,
             cancel_inflight_on_budget_exhaustion=cancel_inflight_on_budget_exhaustion,
@@ -194,13 +196,13 @@ class AsyncProcessScheduler:
         max_quanta: int | None = _SCHEDULER_DEFAULTS.max_quanta,
         *,
         cancel_inflight_on_budget_exhaustion: bool = True,
-        pids: Iterable[str] | None = None,
+        pids: PidScope | None = None,
     ) -> list[Any]:
         self.validate_run_controls(
             max_quanta=max_quanta,
             cancel_inflight_on_budget_exhaustion=cancel_inflight_on_budget_exhaustion,
         )
-        selected_pids = self._normalize_pid_scope(pids)
+        selected_pids = pids if callable(pids) else self._normalize_pid_scope(pids)
         with self._run_lock:
             return self._run_until_idle_locked(
                 quantum,
@@ -215,7 +217,7 @@ class AsyncProcessScheduler:
         max_quanta: int | None = _SCHEDULER_DEFAULTS.max_quanta,
         *,
         cancel_inflight_on_budget_exhaustion: bool = True,
-        pids: frozenset[str] | None = None,
+        pids: frozenset[str] | Callable[[], Iterable[str]] | None = None,
     ) -> list[Any]:
         results: list[Any] = []
         futures: dict[str, Future[list[Any]]] = {}
@@ -250,7 +252,7 @@ class AsyncProcessScheduler:
                     break
                 try:
                     process_results.append(
-                        self._run_quantum(pid, quantum, pids=pids)
+                        self._run_quantum(pid, quantum, pids=self._current_run_scope(pids))
                     )
                 except _QuantumCancelled:
                     raise
@@ -268,9 +270,8 @@ class AsyncProcessScheduler:
         while True:
             # Start one future per runnable pid. Each future keeps advancing its own
             # process until it blocks, exits, fails, or the shared budget is used.
-            for pid in self.runnable_pids(pids=pids):
-                if budget_exhausted():
-                    break
+            candidates = () if budget_exhausted() else self.runnable_pids(pids=self._current_run_scope(pids))
+            for pid in candidates:
                 if pid not in futures and reserve_quantum():
                     futures[pid] = self._submit(pid, lambda selected_pid=pid: process_loop(selected_pid, initial_reserved=True))
 
@@ -292,17 +293,11 @@ class AsyncProcessScheduler:
                 continue
 
             if budget_exhausted():
-                runnable_dependencies = [
-                    pid
-                    for pid in self.runnable_pids(pids=pids)
-                    if pid not in futures
-                ]
-                if (
-                    runnable_dependencies
-                    and self._has_waiting_pending_future(futures)
-                    and unblock_quanta_limit is not None
-                    and unblock_quanta_used < unblock_quanta_limit
-                ):
+                runnable_dependencies = self._unblock_dependencies(
+                    futures, pids=pids, continue_wait=not cancel_inflight_on_budget_exhaustion,
+                    within_budget=unblock_quanta_limit is not None and unblock_quanta_used < unblock_quanta_limit,
+                )
+                if runnable_dependencies:
                     # A bounded run may have spent its nominal budget inside a
                     # parent quantum that is waiting for a child/message. Grant
                     # limited dependency quanta so the waiter can be unblocked.
@@ -854,6 +849,39 @@ class AsyncProcessScheduler:
             if not future.done():
                 return True
         return False
+
+    def _current_run_scope(self, pids: frozenset[str] | Callable[[], Iterable[str]] | None) -> frozenset[str] | None:
+        if not callable(pids):
+            return pids
+        current = self._normalize_pid_scope(pids())
+        if current is None:
+            raise ValidationError("a dynamic scheduler scope must return a collection of process ids")
+        return current
+
+    def _unblock_dependencies(
+        self, futures: dict[str, Future[list[Any]]], *, pids: frozenset[str] | Callable[[], Iterable[str]] | None,
+        continue_wait: bool, within_budget: bool,
+    ) -> list[str]:
+        if not self._has_waiting_pending_future(futures):
+            return []
+        candidates = [pid for pid in self.runnable_pids(pids=self._current_run_scope(pids)) if pid not in futures]
+        if callable(pids) and continue_wait:
+            # An admitted syscall can wait for a newly created child that
+            # needs several quanta to finish. Only its actual dependency may
+            # exceed the ordinary bounded dependency allowance.
+            awaited = self._waiting_child_pids(futures)
+            dependencies = [pid for pid in candidates if pid in awaited]
+            if dependencies:
+                return dependencies
+        return candidates if within_budget else []
+
+    def _waiting_child_pids(self, futures: dict[str, Future[list[Any]]]) -> set[str]:
+        children = set()
+        for pid, future in futures.items():
+            process = self.store.get_process(pid)
+            if not future.done() and process and isinstance(process.wait_state, ChildProcessWait):
+                children.add(process.wait_state.child_pid)
+        return children
 
     def _has_waiting_pending_future(self, futures: dict[str, Future[list[Any]]]) -> bool:
         for pid, future in futures.items():

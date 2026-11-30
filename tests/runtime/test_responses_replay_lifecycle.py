@@ -66,6 +66,8 @@ def test_coding_replay_survives_interactive_attach_and_detach(tmp_path, monkeypa
         assert SECRET + "1" in dumps(next_calls.inputs[1])
         for items, mode in zip(next_calls.inputs, (ATTACHED_MODE, ONE_SHOT_MODE), strict=True):
             assert items[-1]["role"] == "user" and items[-1]["content"].endswith(mode)
+            assert sum(CODING_COMPLETION_CONTRACT in item["content"] for item in items
+                       if item.get("role") == "system") == 1
             system = [item["content"] for item in items if item.get("role") == "system"][-1]
             assert CODING_COMPLETION_CONTRACT in system
             assert "block in receive_process_messages" in system

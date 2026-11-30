@@ -293,7 +293,7 @@ class ProcessManager:
         _task_run_epoch: int | None = None,
         _task_run_role: str | None = "root",
         _task_run_commit: Callable[[str, str, str, str], None] | None = None,
-        _before_publish: Callable[[], None] | None = None,
+        _publish_paused: bool = False,
     ) -> str:
         if (_claim_owner_id is None) != (_execution_token_out is None):
             raise ValidationError(
@@ -381,18 +381,9 @@ class ProcessManager:
             )
             self._run_after_spawn_hooks(pid, selected_image, publication_id)
             self._publication_phase(publication_id, "image_configured")
-            # Host handoffs can retire a predecessor while this launch is still
-            # compensatable and ineligible for scheduler claims.
-            if _before_publish is not None:
-                _before_publish()
             with self.store.transaction():
                 process = self._get(pid)
-                process = self.transitions.transition(
-                    pid,
-                    ProcessStatus.RUNNABLE,
-                    expected_revision=process.revision,
-                    expected_status=ProcessStatus.CREATED,
-                )
+                process = self._publish_root_state(process, paused=_publish_paused)
                 execution_token: ProcessExecutionToken | None = None
                 event = self.events.emit(
                     EventType.PROCESS_CREATED,
@@ -465,6 +456,14 @@ class ProcessManager:
             return self._finish_failed_launch(publication_id, pid, exc)
         finally:
             control_scope.close()
+
+    def _publish_root_state(self, process: AgentProcess, *, paused: bool) -> AgentProcess:
+        """Publish a Host-staged root with its pause already durable."""
+        return self.transitions.transition(
+            process.pid, ProcessStatus.PAUSED if paused else ProcessStatus.RUNNABLE,
+            expected_revision=process.revision, expected_status=ProcessStatus.CREATED,
+            wait_state=PausedProcessWait() if paused else None,
+        )
 
     def spawn_claimed(
         self,

@@ -764,6 +764,10 @@ class ToolDefaults:
     coding_search_page_size: int = 50
     coding_search_scan_bytes: int = 8 * 1_048_576
     coding_search_timeout_s: float = 10.0
+    coding_search_pattern_max_chars: int = 512
+    coding_ignore_rule_max_chars: int = 4_096
+    coding_ignore_max_chars: int = 65_536
+    coding_ignore_max_rules: int = 1_024
     coding_line_preview_chars: int = 2_000
     coding_read_lines: int = 100
 
@@ -1291,6 +1295,8 @@ class AgentLibOSConfig:
 
 def _validate_coding_limits(tools: ToolDefaults) -> None:
     for name in ("coding_search_page_size", "coding_search_scan_bytes", "coding_search_timeout_s",
+                 "coding_search_pattern_max_chars", "coding_ignore_rule_max_chars",
+                 "coding_ignore_max_chars", "coding_ignore_max_rules",
                  "coding_line_preview_chars", "coding_read_lines"):
         _positive(f"tools.{name}", getattr(tools, name))
 

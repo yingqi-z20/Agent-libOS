@@ -15,15 +15,16 @@ import threading
 from typing import TYPE_CHECKING, Any
 
 from agent_libos.api.interactive_coding import (
-    MODEL_RETRY_NOTICE, can_retry_model, cancel_coding_tree, coding_process_tree, retry_model, stage_coding_restart,
+    MODEL_RETRY_NOTICE, can_retry_model, cancel_coding_tree, coding_process_tree, retry_model,
 )
-from agent_libos.llm.interactive import budget_stopped, budget_summary, interactive_coding, waiting_for_input
+from agent_libos.llm.interactive import InteractiveModelCalls, budget_stopped, budget_summary, interactive_coding, waiting_for_input
 from agent_libos.config.defaults import TUI_THEME_PATTERN, is_coding_image
 from agent_libos.models import (
     DataFlowContext, DataFlowOutcome, DataSink, ProcessMessage, ProcessMessageKind,
     ProcessMessageStatus, ProcessStatus,
 )
-from agent_libos.models.exceptions import CapabilityDenied, HumanApprovalRequired, LibOSError, NotFound
+from agent_libos.models.exceptions import CapabilityDenied, HumanApprovalRequired, LibOSError, NotFound, ProcessError
+from agent_libos.models.human import is_committed_output
 from agent_libos.utils.ids import new_id, utc_now
 from .errors import SubmissionNotStarted, WorkbenchInputError
 from .history import Command, History, HistoryPage, Turn
@@ -82,17 +83,20 @@ class Workbench:
         self._guard = threading.RLock()
         self._page_cursors: dict[str, list[tuple[str, str] | None]] = {}
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tui-turn")
+        self._model_calls = InteractiveModelCalls()
         self._closing = False
         self._scheduled: set[str] = set()
         self._wake_requested: set[str] = set()
         self._baseline: dict[str, Snapshot | None] = {}
         self._volatile_inputs: dict[str, ProcessMessage] = {}
+        self._connected_at = utc_now()
         self._shown_inputs: set[str] = set()
         self._live_turns: set[str] = set()
         self._notes: dict[str, str] = {}
         self._cards: dict[str, dict[str, Any]] = {}
         self._display_session: dict[str, str] = {}
-        self._feedback = ToolFeedback(runtime, history, self._snapshot_tool_display)
+        self._detail_releases: dict[str, str] = {}
+        self._feedback = ToolFeedback(runtime, history, self._snapshot_tool_display, turn_end=self._evidence.turn_end)
         resumable = self._reconcile()
         self._session = history.active_session() or history.new_session(runtime.config.llm.default_profile_id)
 
@@ -159,16 +163,15 @@ class Workbench:
             if turn.status == "not_started":
                 return turn.status
             refs = self.history.refs(turn.id)
-            if turn.kind == "restart":
-                if ("admitted", turn.id) not in refs:
-                    return self._recover_unadmitted_restart(pid)
-                if self.operations.trusted:
-                    self._resume_restart(pid, refs)
-            process = self._processes.get(pid)
+            if turn.kind == "restart" and ("admitted", turn.id) not in refs:
+                return self._recover_unadmitted_restart(pid)
             if ("input_ready", turn.id) in refs and ("admitted", turn.id) not in refs:
                 if not self._confirm_admission(turn, pid):
-                    return "unknown"
+                    return self._hold_incomplete_turn(turn, pid)
                 refs = self.history.refs(turn.id)
+            if self.operations.trusted and ("admitted", turn.id) in refs:
+                self._resume_admitted_turn(pid, refs)
+            process = self._processes.get(pid)
             if turn.status == _AWAITING and any(kind == "handoff_wait" for kind, _ in refs):
                 return _AWAITING
             if turn.status not in _FINISHED and ("admitted", turn.id) in refs:
@@ -179,9 +182,15 @@ class Workbench:
         except NotFound:
             return "unavailable"
         if status not in _FINISHED and ("admitted", turn.id) not in self.history.refs(turn.id):
-            # Crash during admission. Its input/context may be partial.
-            return "unknown"
+            return self._hold_incomplete_turn(turn, pid)
         return status
+
+    def _hold_incomplete_turn(self, turn: Turn, pid: str) -> str:
+        # Older workbenches published ordinary roots before admitting the input.
+        if turn.kind == "agent" and self._processes.get(pid).status == ProcessStatus.RUNNABLE:
+            self._processes.pause(pid, "TUI turn admission is incomplete")
+            self.history.add_ref(turn.id, "admission_pause", str(self._processes.get(pid).state_generation))
+        return "unknown"
 
     def new_session(self) -> str:
         with self._guard:
@@ -202,9 +211,14 @@ class Workbench:
 
     def set_trust(self, enabled: bool) -> None:
         with self._guard:
+            newly_trusted = enabled and not self.operations.trusted
             self.operations.set_trusted(enabled)
-            if not enabled:
+            if newly_trusted:
+                for turn_id in self._reconcile():
+                    self._schedule(turn_id)
+            elif not enabled:
                 self._feedback.clear()
+                self._detail_releases.clear()
                 self._shown_inputs.clear()
                 self._baseline.clear()
                 self._cards.clear()
@@ -229,6 +243,8 @@ class Workbench:
         restart = text.split(maxsplit=1)[:1] == ["/restart"]
         if restart:
             text = text[len("/restart"):].strip()
+        elif text.startswith("//"):
+            text = text[1:]
         if not text:
             raise WorkbenchInputError("Use /restart <new task>" if restart else "Enter a message")
         key = request_id or new_id("submission")
@@ -303,9 +319,12 @@ class Workbench:
                 pass  # Retry the interrupted cleanup on explicit submission.
         return "unknown"
 
-    def _resume_restart(self, pid: str, refs: list[tuple[str, str]]) -> bool:
+    def _resume_admitted_turn(self, pid: str, refs: list[tuple[str, str]]) -> bool:
         process = self._processes.get(pid)
-        if process.status != ProcessStatus.PAUSED or ("restart_pause", str(process.state_generation)) not in refs:
+        generation = str(process.state_generation)
+        if process.status != ProcessStatus.PAUSED or not any(
+            (kind, generation) in refs for kind in ("admission_pause", "restart_pause")
+        ):
             return False
         self._processes.resume(pid, expected_state_generation=process.state_generation)
         return True
@@ -331,21 +350,20 @@ class Workbench:
             self._discard_restart(turn.pid)
             self.history.finish(turn.id, "not_started")
             return
-        resumed = self._resume_restart(turn.pid, refs)
+        resumed = self._resume_admitted_turn(turn.pid, refs)
         if resumed or turn.status == "unknown":
             status = self._processes.get(turn.pid).status
             if status == ProcessStatus.RUNNABLE:
                 self._schedule(turn.id)
             self.history.finish(turn.id, status.value)
 
-    def _launch_turn(self, turn: Turn, text: str) -> tuple[str, int | None]:
-        launch = dict(
+    def _launch_turn(self, turn: Turn, text: str) -> tuple[str, int]:
+        pid = self._processes.spawn(
             image=self.config.runtime.coding_image_id, goal=text, llm_profile_id=turn.profile_id, working_directory=".",
             authority_manifest=self.operations.manifest({"tui_session": turn.session_id, "tui_turn": turn.id}),
+            _publish_paused=True,
         )
-        if turn.kind == "restart":
-            return stage_coding_restart(self._processes, **launch)
-        return self._processes.spawn(**launch), None
+        return pid, self._processes.get(pid).state_generation
 
     def _start_turn(self, session, receipt: str, digest: str, text: str, parked: str | None,
                     *, restart_from: str | None = None) -> str:
@@ -367,6 +385,8 @@ class Workbench:
             else:
                 pid, pause_generation = self._launch_turn(turn, text)
             self.history.bind_pid(turn.id, pid)
+            if pause_generation is not None:
+                self.history.add_ref(turn.id, "admission_pause", str(pause_generation))
             self._baseline[turn.id] = self._capture()
             prior = self._context(session.id, turn.id, pid) if restore else ()
             if parked and restore:
@@ -386,10 +406,9 @@ class Workbench:
             self._record_input(pid, turn.id, text, receipt, first=not parked)
             if restart_from:
                 cancel_coding_tree(self._processes, restart_from, "Explicit interactive restart")
-                self.history.seal_turn(turn.id, "running", [("restart_pause", str(pause_generation)), ("admitted", turn.id)])
+            self.history.add_ref(turn.id, "admitted", turn.id)
+            if pause_generation is not None:
                 self._processes.resume(pid, expected_state_generation=pause_generation)
-            else:
-                self.history.add_ref(turn.id, "admitted", turn.id)
             self._schedule(turn.id)
             return turn.id
         except Exception as exc:
@@ -399,6 +418,11 @@ class Workbench:
 
     def _abort_admission(self, turn: Turn, pid: str | None) -> bool:
         refs = self.history.refs(turn.id)
+        if pid is None and turn.kind == "agent":
+            matches = self._recoverable_bindings([turn]).get((turn.session_id, turn.id), [])
+            if len(matches) == 1:
+                pid = matches[0]
+                self.history.bind_pid(turn.id, pid)
         if turn.kind == "restart" and ("admitted", turn.id) not in refs:
             self.history.finish(turn.id, "unknown")
             if not pid:
@@ -462,10 +486,12 @@ class Workbench:
         refs = self.history.refs(prior.id)
         if ("input_hash", digest) not in refs:
             raise WorkbenchInputError("Submission identity was reused with a different message")
-        if prior.status == "not_started":
+        if prior.status == "not_started" or ("not_delivered", receipt) in refs:
             raise SubmissionNotStarted(WorkbenchInputError("Turn did not start. Send the request again."))
         if prior.status == "unknown" and prior.pid and self._owns_turn(prior, prior.pid):
             if self._confirm_admission(prior, prior.pid):
+                self._resume_admitted_turn(prior.pid, self.history.refs(prior.id))
+                self.history.finish(prior.id, self._processes.get(prior.pid).status.value)
                 prior = self.history.get_turn(prior.id)
                 if prior.status == ProcessStatus.RUNNABLE.value:
                     self._schedule(prior.id)
@@ -511,7 +537,17 @@ class Workbench:
         # Record the id before dispatch; ambiguous submissions are never replayed.
         self.history.add_ref(turn.id, "input_hash", digest)
         self.history.add_ref(turn.id, "submission", receipt)
-        self._record_input(turn.pid, turn.id, text, receipt, first=False)
+        try:
+            self._record_input(turn.pid, turn.id, text, receipt, first=False)
+        except ProcessError:
+            # Resolve only a known pre-delivery failure. An ambiguous outcome
+            # must keep its receipt, even after the process becomes terminal.
+            found = self._messages.list(turn.pid, include_acked=True, sender=f"human:{self.config.runtime.default_human}",
+                                        channel="tui", correlation_id=receipt)
+            if not found and self._processes.get(turn.pid).status in _TERMINAL:
+                self.history.add_ref(turn.id, "not_delivered", receipt)
+                raise SubmissionNotStarted(WorkbenchInputError("The turn ended before this message was delivered."))
+            raise
         self._schedule(turn.id)
 
     @staticmethod
@@ -528,7 +564,7 @@ class Workbench:
             self.history.add_ref(turn_id, "attachment", self._attachment_id(receipt, file))
 
     def _inputs(self, turn: Turn) -> list[ProcessMessage]:
-        if not turn.pid or (not self.config.llm.persist_full_io and turn.id not in self._live_turns):
+        if not turn.pid:
             return []
         limit = min(self.config.tools.message_read_hard_limit, self.config.tools.message_filter_ids_hard_limit)
         allowed = [value for kind, value in self.history.refs(turn.id) if kind == "user"][-limit:]
@@ -537,6 +573,8 @@ class Workbench:
             sender=f"human:{self.config.runtime.default_human}", limit=limit,
         ) if allowed else []
         first = self._volatile_inputs.get(turn.id)
+        if not self.config.llm.persist_full_io:
+            messages = [msg for msg in messages if msg.created_at >= self._connected_at]
         return ([first] if first is not None else []) + messages
 
     def _context(
@@ -546,14 +584,12 @@ class Workbench:
         for turn in reversed(self.history.turns(session_id)):
             if turn.id == new_turn_id or not turn.pid or turn.status in _UNAVAILABLE:
                 continue
-            if not self.config.llm.persist_full_io and turn.id not in self._live_turns:
-                continue
             records = []
             bound = {ref for kind, ref in self.history.refs(turn.id) if kind == "attachment"}
             for message in self._inputs(turn):
                 records.append((message.created_at, "user", message.message_id, message.body, user_flow(message)))
                 records.extend(self._historical_files(recipient, message, bound, seen_files))
-            for view in self._turn_views(turn, turn.pid, self._refs(turn), allow_history=True):
+            for view in self._turn_views(turn, turn.pid, self._refs(turn), outputs_only=True):
                 if view["payload"].get("type") == "output" and view["status"] == "delivered":
                     out = self.presentation.history_output(turn.pid, view["request_id"])
                     if out:
@@ -589,9 +625,18 @@ class Workbench:
                    "Earlier referenced version unavailable or access changed.", user_flow(message))
 
     def _capture(self, baseline: Snapshot | None = None) -> Snapshot | None:
+        if baseline and baseline.unavailable_reason:
+            return baseline
         try:
-            return self._snapshot_workspace(self.operations.actor_pid, baseline=baseline)
-        except (LibOSError, OSError):
+            pid = self.operations.actor_pid
+            budget = self._processes.get(pid).resource_budget
+            if any(limit is not None for limit in (budget.max_external_read_bytes, budget.max_subprocess_wall_seconds,
+                                                   budget.max_subprocess_cpu_seconds, budget.max_subprocess_memory_bytes)):
+                return Snapshot(unavailable_reason="finite workspace helper budget; use /diff workspace for a current diff")
+            return self._snapshot_workspace(pid, baseline=baseline)
+        except CapabilityDenied:
+            return Snapshot(unavailable_reason="workspace access unavailable; use /diff workspace to review")
+        except (LibOSError, OSError, UnicodeError):
             return None
 
     def _schedule(self, turn_id: str) -> None:
@@ -624,7 +669,7 @@ class Workbench:
                     self._notes[turn.id] = "Quantum budget reached"
                     break
                 process = self._processes.get(turn.pid)
-                with interactive_coding(process, self.config.runtime.coding_image_id,
+                with self._model_calls.attached(), interactive_coding(process, self.config.runtime.coding_image_id,
                                         self.config.runtime.default_human, "tui", self._guard):
                     batch = self._advance(
                         max_quanta=1, pids=self._scope(turn.pid), process_human_queue=False,
@@ -652,20 +697,16 @@ class Workbench:
             return
         process = self._processes.get(turn.pid)
         status = process.status.value
-        if process.status in _TERMINAL:
-            refs = [("sealed_at", process.updated_at)]
-        elif waiting_for_input(process, self.config.runtime.default_human, "tui"):
-            refs = self._evidence.handoff(turn, process)
-            if not refs:
-                return
-            status = _AWAITING
-        else:
+        refs = self._evidence.boundary(turn, process)
+        if not refs:
             return
+        if process.status not in _TERMINAL:
+            status = _AWAITING
         if self.operations.trusted:
             before = self._baseline.get(turn.id)
             result = turn_diff(before, self._capture(before))
             self.history.save_patch(turn.id, result.text, result.flow)
-            refs.extend(self._evidence.freeze(turn, self._scope(turn.pid)))
+        refs.extend(self._evidence.freeze(turn, self._scope(turn.pid), through=dict(refs)["sealed_at"]))
         self.history.seal_turn(turn.id, status, refs)
         self._baseline.pop(turn.id, None)
 
@@ -684,9 +725,14 @@ class Workbench:
                 raise WorkbenchInputError("No interrupted model request to retry")
             self._schedule(turn.id)
 
-    def close(self) -> None:
+    def begin_close(self) -> None:
+        """Stop new quanta and notify any cancellable model call before joining UI workers."""
+        self._model_calls.interrupt()
         with self._guard:
             self._closing = True
+
+    def close(self) -> None:
+        self.begin_close()
         self._worker.shutdown(wait=True, cancel_futures=True)
         # A quantum already issued before exit may have reached terminal state
         # while the screen was closing. Preserve its final patch before release.
@@ -712,7 +758,7 @@ class Workbench:
     def files(self, query: str) -> list[str]:
         with self._guard:
             self._require_trust()
-            result = self._find_files(self.operations.actor_pid, query)
+            result = self._find_files(self.operations.workspace_actor(renew=True), query)
             # Bind the complete filename array; filenames may themselves contain newlines.
             data = self._display(json.dumps(result.paths, ensure_ascii=False), result.flow)
             return json.loads(data)
@@ -721,7 +767,7 @@ class Workbench:
         with self._guard:
             self._require_trust()
             if scope == "workspace":
-                result = self._git_diff(self.operations.actor_pid)
+                result = self._git_diff(self.operations.workspace_actor(renew=True))
                 return self._display(result.text, result.flow)
             if scope != "turn":
                 raise WorkbenchInputError("Unknown diff scope")
@@ -729,6 +775,7 @@ class Workbench:
                     else self.history.boundary_turn(self._session.id, latest=True))
             if not turn or turn.session_id != self._session.id:
                 return "No turn selected"
+            self.operations.workspace_actor(renew=True)
             # Volatile patches can contain protected bytes. The saved projection
             # is authoritative for durable history and expires under Host policy.
             patch = self.history.load_patch(turn.id)
@@ -744,11 +791,11 @@ class Workbench:
     def _display_input(self, message: ProcessMessage) -> str:
         flow = user_flow(message)
         text = message.body
-        actor = self.operations.actor_pid
         human = self.config.runtime.default_human
         destination = DataSink(f"human:{human}:tui", trust_identity=f"human:{human}:{self.config.runtime.terminal_channel}")
-        receipt = _fingerprint(actor, message.message_id, text, json.dumps(flow.to_dict(), sort_keys=True))
         try:
+            actor = self.operations.actor_pid
+            receipt = _fingerprint(actor, message.message_id, text, json.dumps(flow.to_dict(), sort_keys=True))
             if receipt in self._shown_inputs and self._classify(sink=destination, context=flow) == DataFlowOutcome.ALLOW:
                 self._require_cap(actor, f"human:{human}", "write", consume=False)
                 return text
@@ -789,7 +836,7 @@ class Workbench:
             card = self._card(view, remember=False)
             if not card or card["id"] != request_id or choice not in {c["id"] for c in card["choices"]}:
                 raise WorkbenchInputError("Invalid or stale decision")
-            current = self.presentation.view(view["request_id"])
+            current = self.presentation.view(view["request_id"], pending_only=True)
             current_card = self._card(current, remember=False)
             if not current_card or current_card["id"] != request_id:
                 raise WorkbenchInputError("Request changed; review its current card")
@@ -815,9 +862,14 @@ class Workbench:
                 return "Tool result unavailable"
             status, text, flow = entry
             try:
-                return self._display(f"{status}\n{text}", flow)
-            except (CapabilityDenied, HumanApprovalRequired):
+                displayed = self._display(f"{status}\n{text}", flow)
+            except HumanApprovalRequired as exc:
+                self._detail_releases[operation_id] = exc.request_id
                 return "Protected tool result"
+            except CapabilityDenied:
+                return "Protected tool result"
+            self._detail_releases.pop(operation_id, None)
+            return displayed
 
     def _refs(self, turn: Turn) -> dict[str, list[str]]:
         refs = defaultdict(list)
@@ -825,31 +877,36 @@ class Workbench:
             refs[kind].append(key)
         return refs
 
-    def _turn_views(self, turn: Turn, pid: str, refs: dict[str, list[str]], *, allow_history: bool):
-        if "sealed_at" not in refs:
-            for view in self.presentation.views(pid, pending_only=not allow_history):
-                if view["created_at"] >= turn.created_at:
-                    yield view
-            return
-        if not allow_history:
-            return
-        for key in refs.get("human_request", []):
-            request = self._human.requests.get(key)
-            if request is None or request.pid != pid:
+    def _turn_views(self, turn: Turn, pid: str, refs: dict[str, list[str]], *, outputs_only: bool = False):
+        if "sealed_at" in refs:
+            requests = self._evidence.sealed_requests(turn, pid, refs)
+        else:
+            requests = self._human.list(pid, limit=self.config.gui.snapshot_collection_max_items)
+        for request in requests:
+            if request is None or request.pid != pid or request.created_at < turn.created_at:
                 continue
-            view = self.presentation.view(key)
+            pending = request.status.value == "pending"
+            if pending:
+                if outputs_only or request.payload.get("type") == "output":
+                    continue
+            elif not (is_committed_output(request) and (
+                    self.config.llm.persist_full_io or request.created_at >= self._connected_at)):
+                continue
+            key = request.request_id
+            view = self.presentation.view(key, pending_only=pending)
             yield view
-            # A changed Sink policy can create a presentation release after
-            # the turn was sealed. Follow the current parent link.
-            release_id = view.get("release_request_id")
-            if not (view["payload"].get("release_required") and release_id):
-                continue
-            release = self._human.requests.get(release_id)
-            if (release and release.pid == pid and release.status.value == "pending"
-                    and release.payload.get("type") == "data_release_approval"):
-                release_view = self.presentation.view(release_id)
-                if release_view.get("release_for_request_id") == key:
-                    yield release_view
+            if not outputs_only and view["payload"].get("release_required"):
+                yield from self._linked_release_views(view)
+
+    def _linked_release_views(self, view: dict[str, Any]):
+        # A policy change can create a release after the turn was sealed.
+        release_id = view.get("release_request_id")
+        release = self._human.requests.get(release_id) if release_id else None
+        if (release and release.pid == view["pid"] and release.status.value == "pending"
+                and release.payload.get("type") == "data_release_approval"):
+            candidate = self.presentation.view(release_id, pending_only=True)
+            if candidate.get("release_for_request_id") == view["request_id"]:
+                yield candidate
 
     def _tool_items(self, pid: str, turn: Turn, refs: dict[str, list[str]]) -> list:
         items = []
@@ -862,6 +919,12 @@ class Workbench:
             row = {"id": op.operation_id, "kind": "tool", "turn_id": turn.id,
                    "title": "Model request" if op.kind.value == "llm_request" else op.name,
                    "text": "completed" if detail and status == "succeeded" else status, "has_detail": detail}
+            if detail:
+                row["detail_ready"] = self._feedback.is_live(turn.session_id, op.operation_id)
+                if release_id := self._detail_releases.get(op.operation_id):
+                    release = self._human.requests.get(release_id)
+                    if release and release.status.value == "approved":
+                        row["detail_release"] = release_id
             items.append((op.started_at, row))
         return items
 
@@ -880,13 +943,12 @@ class Workbench:
             item(message.message_id, "user", self._display_input(message), message.created_at)
         if not inputs:
             item(turn.id, "status", "Earlier input is unavailable", turn.created_at)
-        allow_history = self.config.llm.persist_full_io or turn.id in self._live_turns
         refs = self._refs(turn)
         for pid in self._scope(turn.pid):
-            for view in self._turn_views(turn, pid, refs, allow_history=allow_history):
+            for view in self._turn_views(turn, pid, refs):
                 payload = view["payload"]
                 if view["status"] == "delivered" and payload.get("type") == "output":
-                    text = payload.get("message") if allow_history else None
+                    text = payload.get("message")
                     if not isinstance(text, str):
                         text = "Protected or unavailable output"
                     item(view["request_id"], "assistant", text, view["created_at"])

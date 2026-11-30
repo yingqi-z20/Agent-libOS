@@ -1176,6 +1176,7 @@ class OperationRepositoryProtocol(Protocol):
         root_operation_id: str | None = None,
         roots_only: bool = False,
         state: str | None = None,
+        started_through: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
     ) -> list[OperationRecord]: ...
@@ -2300,6 +2301,7 @@ class SnapshotCheckpointBackendProtocol(
         *,
         human: str | None = None,
         status: HumanRequestStatus | str | None = None,
+        created_through: str | None = None,
         limit: int | None = None,
         newest: bool = False,
     ) -> list[HumanRequest]: ...
@@ -2485,6 +2487,7 @@ class OperationEvidenceBackendProtocol(TransactionBackendProtocol, Protocol):
         root_operation_id: str | None = None,
         roots_only: bool = False,
         state: str | None = None,
+        started_through: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
     ) -> list[OperationRecord]: ...

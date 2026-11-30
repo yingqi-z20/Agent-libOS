@@ -76,24 +76,29 @@ def _is_workspace_edit(record: AuditRecord) -> bool:
     return operation in {"switch", "integrate", "worktree", "apply_patch", "pull", "merge_pull_request"}
 
 
-def _latest_actor_edit(runtime: Any, pid: str) -> str:
+def _latest_actor_changes(runtime: Any, pid: str) -> tuple[str, str]:
     page_size = runtime.config.runtime.operation_recovery_page_size
     cursor = None
+    last_shell = ""
     while True:
         records = runtime.uow.evidence.list_audit(actor=pid, limit=page_size, before_record_id=cursor)
         # Limited audit pages arrive oldest first. Walk back to the first
         # applicable completion without loading the process's entire history.
         for record in reversed(records):
             if _is_workspace_edit(record):
-                return record.timestamp
+                return record.timestamp, last_shell
+            if not last_shell and record.action.startswith("primitive.shell."):
+                if record.action == "primitive.shell.run" or (record.decision or {}).get("effect_outcome") == "unknown":
+                    last_shell = record.timestamp
         if len(records) < page_size:
-            return ""
+            return "", last_shell
         cursor = records[0].record_id
 
 
-def _latest_workspace_edit(runtime: Any, pid: str) -> str:
+def _latest_workspace_changes(runtime: Any, pid: str) -> tuple[str, str, str]:
     """Children share the Runtime workspace even after they finish."""
     latest = ""
+    own_shell = child_shell = ""
     pending = [pid]
     seen: set[str] = set()
     while pending:
@@ -101,9 +106,14 @@ def _latest_workspace_edit(runtime: Any, pid: str) -> str:
         if actor in seen:
             continue
         seen.add(actor)
-        latest = max(latest, _latest_actor_edit(runtime, actor))
+        edit, shell = _latest_actor_changes(runtime, actor)
+        latest = max(latest, edit)
+        if actor == pid:
+            own_shell = shell
+        else:
+            child_shell = max(child_shell, shell)
         pending.extend(p.pid for p in runtime.uow.processes.list_child_processes(actor))
-    return latest
+    return latest, own_shell, child_shell
 
 
 def coding_verification(runtime: Any, pid: str) -> list[dict]:
@@ -116,7 +126,7 @@ def coding_verification(runtime: Any, pid: str) -> list[dict]:
     )
     if not commands:
         return []
-    latest_edit = _latest_workspace_edit(runtime, pid)
+    latest_edit, own_shell, child_shell = _latest_workspace_changes(runtime, pid)
     links = evidence.list_operation_evidence(operation_ids=[op.operation_id for op in commands], evidence_types=["tool_call"])
     oids = {link.operation_id: link.metadata.get("result_oid") for link in links if link.role == "result"}
     profile = runtime.process.get(pid).llm_profile_id or runtime.config.llm.default_profile_id
@@ -126,6 +136,12 @@ def coding_verification(runtime: Any, pid: str) -> list[dict]:
     # Give recent commands first claim on the display budget; return them chronologically.
     for op in commands:
         timing = _edit_timing(op.started_at, op.completed_at, latest_edit)
+        # A shell can write outside the instrumented filesystem primitives. Its
+        # own provider receipt precedes the completion of the enclosing tool.
+        if timing not in {"before_latest_edit", "overlaps_latest_edit"} and (
+            own_shell > (op.completed_at or op.started_at) or child_shell > op.started_at
+        ):
+            timing = "workspace_change_unknown"
         record = {"receipt_id": op.operation_id, "timing": timing, "status": command_status(op.outcome.value, None)}
         oid = oids.get(op.operation_id)
         observed = result_snapshot(runtime, pid, oid, "run_shell_command") if oid else None

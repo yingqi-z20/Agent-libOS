@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import partial
 import json
@@ -236,13 +236,14 @@ class WorkbenchApp(App[None]):
         self.chinese = (language or locale.getlocale()[0] or "en").lower().startswith("zh")
         self.backend_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="libos-tui")
         self.state: dict[str, Any] = {}
-        self.send_intent: tuple[str, str, str] | None = None
+        self.send_intents: dict[str, tuple[str, str]] = {}
         self.view_lock = asyncio.Lock()
         self.layout_revision = 0
         self.last_rows: list[dict[str, Any]] = []
         self.last_requests: list[dict[str, Any]] = []
         self.row_widgets: list[Widget] = []
         self.operation_pending = False
+        self._revocation: Future[None] | None = None
         self.poll_error = ""
         self.review_epoch = 0
         self.open_review: tuple[str, str | None] | None = None
@@ -331,10 +332,17 @@ class WorkbenchApp(App[None]):
         self.set_interval(0.1, self.tick)
 
     def on_unmount(self) -> None:
-        self.send_intent = None
-        self.backend_pool.shutdown(wait=True, cancel_futures=True)
+        self.send_intents.clear()
+        self.controller.begin_close()
+        try:
+            if self._revocation is not None:
+                self._revocation.result()
+        finally:
+            self.backend_pool.shutdown(wait=True, cancel_futures=True)
 
     async def call(self, method: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if self._revocation is not None:
+            await asyncio.shield(asyncio.wrap_future(self._revocation))
         return await asyncio.get_running_loop().run_in_executor(
             self.backend_pool, partial(method, *args, **kwargs)
         )
@@ -351,17 +359,16 @@ class WorkbenchApp(App[None]):
                 self.poll_error = problem_text(exc)
                 self.update_notice()
                 return
+            if self._revocation is not None and new_state["trusted"]:
+                # A snapshot already dispatched before the operator revoked trust.
+                return
             self.poll_error = ""
             old_id = self.state.get("session_id")
             changed = old_id != new_state["session_id"]
             if changed or (self.state.get("trusted") and not new_state["trusted"]):
                 self.action_close_diff()
             self.prompt.bind_session(new_state["session_id"], new_state["trusted"])
-            busy = bool(new_state.get("busy"))
-            if (changed or not busy or not self.state.get("busy")
-                    or self.state.get("active_turn_id") != new_state.get("active_turn_id")):
-                self.busy_since = time.monotonic() if busy else None
-                self.interrupt_armed_at = None
+            self.update_activity_clock(new_state, changed)
             self.state = new_state
             theme = new_state.get("theme")
             if theme and theme != self.applied_theme and theme in self.available_themes:
@@ -383,6 +390,13 @@ class WorkbenchApp(App[None]):
                 await self.update_log(rows, requests, changed)
 
     # -- Chrome -----------------------------------------------------------------------------
+
+    def update_activity_clock(self, state: dict[str, Any], changed_session: bool) -> None:
+        busy = bool(state.get("busy"))
+        if (changed_session or not busy or not self.state.get("busy")
+                or self.state.get("active_turn_id") != state.get("active_turn_id")):
+            self.busy_since = time.monotonic() if busy else None
+            self.interrupt_armed_at = None
 
     def current_model(self) -> dict[str, Any]:
         return next((m for m in self.state.get("models", []) if m["id"] == self.state.get("model")), {})
@@ -548,7 +562,6 @@ class WorkbenchApp(App[None]):
         self.call_after_refresh(self.finish_scroll, self.layout_revision, previous_y, follow, anchor)
 
     async def update_approvals(self, requests: list[dict[str, Any]], changed_session: bool) -> None:
-        self.decision_dock.display = bool(requests)
         wanted = {request["id"]: request for request in requests}
         retained = {}
         for widget in list(self.approvals.query(Approval)):
@@ -556,6 +569,8 @@ class WorkbenchApp(App[None]):
             if not changed_session and wanted.get(key) == widget.request:
                 retained[key] = widget
             else:
+                if self.focused is not None and widget in self.focused.ancestors_with_self:
+                    self.composer.focus()
                 await widget.remove()
         ordered = [retained.get(key) or Approval(request, self.t) for key, request in wanted.items()]
         new = [widget for widget in ordered if not widget.is_mounted]
@@ -563,6 +578,7 @@ class WorkbenchApp(App[None]):
             await self.approvals.mount(*new)
         for index, widget in enumerate(ordered):
             self.approvals.move_child(widget, before=index)
+        self.decision_dock.display = bool(requests)
 
     @staticmethod
     def row_keys(rows: list[dict[str, Any]]) -> Iterator[tuple[str, str, str | None]]:
@@ -644,15 +660,16 @@ class WorkbenchApp(App[None]):
     async def send(self) -> None:
         draft = self.composer.text
         text = draft.strip()
-        if not text or self.operation_pending:
+        if not text or self._operation_blocked():
             return
         if not self.state:
             # A paste and Enter can arrive while the first project snapshot
             # is loading. Keep the submission bound to the original draft.
             await self.refresh_view()
-            if not self.state or self.composer.text != draft or self.operation_pending:
+            if not self.state or self.composer.text != draft or self._operation_blocked():
                 return
-        if text.startswith("/") and (text == "/restart" or text.split(maxsplit=1)[0] != "/restart"):
+        if (text.startswith("/") and not text.startswith("//")
+                and (text == "/restart" or text.split(maxsplit=1)[0] != "/restart")):
             self.command(text)
         else:
             session_id = self.state["session_id"]
@@ -671,13 +688,14 @@ class WorkbenchApp(App[None]):
             self.permissions(callback)
 
     def send_draft(self, session: str, original: str) -> None:
-        if self.operation_pending or self.state["session_id"] != session or self.composer.text != original:
+        if self.state["session_id"] != session or self.composer.text != original or self._operation_blocked():
             return
         self.operation_pending = True
         text = original.strip()
-        if not self.send_intent or self.send_intent[:2] != (session, text):
-            self.send_intent = (session, text, str(uuid4()))
-        self.deliver(session, original, self.send_intent[2])
+        intent = self.send_intents.get(session)
+        if intent is None or intent[0] != text:
+            intent = self.send_intents[session] = (text, str(uuid4()))
+        self.deliver(session, original, intent[1])
 
     @work
     async def deliver(self, session: str, original: str, request_id: str) -> None:
@@ -686,11 +704,11 @@ class WorkbenchApp(App[None]):
             self.prompt.remember(session, original)
             if session == self.state["session_id"] and self.composer.text == original:
                 self.composer.clear()
-            self.send_intent = None
+            self.send_intents.pop(session, None)
             await self.refresh_view()
             self.log_view.scroll_end(animate=False)
         except SubmissionNotStarted as exc:
-            self.send_intent = None
+            self.send_intents.pop(session, None)
             self.show_problem(exc.reason)
         except Exception as exc:
             self.show_problem(exc)
@@ -714,7 +732,9 @@ class WorkbenchApp(App[None]):
             if key == "change":
                 if trusted:
                     self.action_close_diff()
-                self.mutate(self.controller.set_trust, not trusted, after=after_trust if not trusted else None)
+                    self.revoke_trust()
+                else:
+                    self.mutate(self.controller.set_trust, True, after=after_trust)
         self.pick(self.t("Project permissions", "项目权限"), choices, selected, detail=scope + "\n" + detail)
 
     def pick(self, title: str, choices: list[Choice], callback: Callable[[str | None], Any], **kwargs: Any) -> None:
@@ -723,9 +743,33 @@ class WorkbenchApp(App[None]):
         kwargs.setdefault("empty", self.t("No results found", "没有匹配项"))
         self.push_screen(Picker(title, choices, placeholder=self.t("Search…", "搜索…"), **kwargs), callback)
 
+    def revoke_trust(self) -> None:
+        if self._revocation is not None:
+            return
+        self.notify(self.t("Revoking project trust…", "正在撤销项目信任…"))
+        self._revocation = self.backend_pool.submit(self.controller.set_trust, False)
+        self.observe_revocation(self._revocation)
+
+    @work
+    async def observe_revocation(self, pending: Future[None]) -> None:
+        try:
+            await asyncio.shield(asyncio.wrap_future(pending))
+            await self.refresh_view()
+        except Exception as exc:
+            self.show_problem(exc)
+        finally:
+            if pending.done():
+                self._revocation = None
+
+    def _operation_blocked(self) -> bool:
+        if self.operation_pending or self._revocation is not None:
+            self.notify(self.t("Another action is in progress. Try again when it finishes.", "操作进行中，请在结束后重试。"))
+            return True
+        return False
+
     @work
     async def mutate(self, method: Callable[..., Any], *args: Any, after: Callable[[], Any] | None = None) -> None:
-        if self.operation_pending:
+        if self._operation_blocked():
             return
         self.operation_pending = True
         try:
@@ -899,12 +943,11 @@ class WorkbenchApp(App[None]):
         parts = text.split(maxsplit=1)
         name = parts[0]
         if name == "/restart":
-            self.composer.load_text("/restart ")
-            self.composer.move_cursor(self.composer.document.end)
-            self.composer.focus()
+            self.prompt.prepare_restart()
             return
         if name not in COMMANDS and name != "/":
-            self.notify(self.t("Unknown command. Press Ctrl+P for commands.", "未知命令。按 Ctrl+P 查看命令。"))
+            self.notify(self.t("Unknown command. Use // for a literal slash or Ctrl+P for commands.",
+                               "未知命令。以 // 开头可发送字面斜杠，按 Ctrl+P 查看命令。"))
             return
         if self.composer.text.strip() == text:
             self.composer.clear()

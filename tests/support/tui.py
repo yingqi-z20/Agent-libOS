@@ -21,6 +21,9 @@ class WorkbenchFixture:
     def snapshot(self) -> dict[str, Any]:
         return deepcopy(self.state)
 
+    def begin_close(self) -> None:
+        pass
+
     def submit(self, text: str, *, request_id: str) -> None:
         self.sent.append((text, request_id))
         self.state["items"].append({"id": "u", "kind": "user", "text": text})

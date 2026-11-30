@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -13,7 +15,7 @@ from pathlib import Path
 from agent_libos.config import AgentLibOSConfig
 from agent_libos.models.data_flow import DataFlowContext
 from agent_libos.models.exceptions import ValidationError
-from agent_libos.storage.sqlite import open_terminal_session_index
+from agent_libos.storage.sqlite import existing_terminal_session_index, open_terminal_session_index
 from agent_libos.utils.ids import new_id, utc_now
 
 
@@ -98,6 +100,48 @@ def index_fingerprint(*parts: object) -> str:
     return hashlib.sha256(value.encode("ascii")).hexdigest()
 
 
+def legacy_index_matches(
+    path: Path, key: str, bindings: set[tuple[str, str, str, str]], cli_pids: set[str],
+) -> bool:
+    """Verify an older sidecar against process/session identities from the leased Runtime."""
+    with existing_terminal_session_index(path) as candidate:
+        bound = candidate.execute("SELECT value FROM settings WHERE key='postgres_index'").fetchone()
+        if bound:
+            return bound == (key,)
+        if cli_pids:
+            return any(pid in cli_pids for (pid,) in candidate.execute("SELECT pid FROM turns WHERE kind='cli'"))
+        for role, record_id, session, pid in bindings:
+            table = "turns" if role == "turn" else "commands"
+            if candidate.execute(
+                f"SELECT 1 FROM {table} WHERE id=? AND session_id=? AND (pid=? OR pid IS NULL)",
+                (record_id, session, pid),
+            ).fetchone():
+                return True
+        return False
+
+
+def copy_legacy_index(source: Path, target: Path, key: str, *, retain_trust: bool) -> None:
+    """Snapshot SQLite (including its journal) and atomically publish a complete private index."""
+    fd, name = tempfile.mkstemp(dir=target.parent, suffix=".sqlite.tmp")
+    os.close(fd)
+    staged = Path(name)
+    try:
+        with (existing_terminal_session_index(source, writable=True) as original,
+              existing_terminal_session_index(staged, writable=True) as migrated):
+            with original:
+                original.execute("INSERT OR IGNORE INTO settings VALUES ('postgres_index', ?)", (key,))
+                if original.execute("SELECT value FROM settings WHERE key='postgres_index'").fetchone() != (key,):
+                    raise ValidationError("Legacy terminal history was already bound to another PostgreSQL store")
+            original.backup(migrated)
+            if not retain_trust:
+                # The old DSN filename can no longer attest the workspace inode.
+                with migrated:
+                    migrated.execute("DELETE FROM settings WHERE key='trusted' AND value='1'")
+        os.replace(staged, target)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 class TerminalSessionStore:
     """Store Runtime record references, command receipts, and intact labeled history patches."""
 
@@ -134,6 +178,18 @@ class TerminalSessionStore:
             if trusted and not self._project_is_current():
                 raise ValidationError("TUI workspace identity changed; reopen the project")
             self._sql.execute("INSERT OR REPLACE INTO settings VALUES ('trusted', ?)", ("1" if trusted else "0",))
+
+    def owns_legacy_actor(self, session_id: str | None, pid: str) -> bool:
+        with self._lock:
+            return self._sql.execute(
+                "SELECT 1 FROM sessions WHERE id=? UNION ALL SELECT 1 FROM actors WHERE pid=? LIMIT 1",
+                (session_id, pid),
+            ).fetchone() is not None
+
+    @property
+    def trust_was_revoked(self) -> bool:
+        with self._lock:
+            return self._sql.execute("SELECT value FROM settings WHERE key='trusted'").fetchone() == ("0",)
 
     @property
     def theme(self) -> str | None:
@@ -241,10 +297,28 @@ class TerminalSessionStore:
             return Turn(*row) if row else None
 
     def seal_turn(self, turn_id: str, status: str, refs: Sequence[tuple[str, str]]) -> None:
+        sealing = any(kind == "sealed_at" for kind, _ in refs)
         with self._lock, self._sql:
+            self._sql.execute("UPDATE turns SET status=? WHERE id=?", (status, turn_id))
+            if sealing:
+                # Live listeners may already have indexed work performed after
+                # the handoff. Preserve the order of the verified live steps.
+                retained = set(refs)
+                existing = self._sql.execute(
+                    "SELECT kind,ref_id FROM refs WHERE turn_id=? AND kind IN ('operation','coding_step','human_request')",
+                    (turn_id,),
+                ).fetchall()
+                self._sql.executemany("DELETE FROM refs WHERE turn_id=? AND kind=? AND ref_id=?",
+                                      ((turn_id, kind, ref) for kind, ref in existing if (kind, ref) not in retained))
             self._sql.executemany("INSERT OR IGNORE INTO refs VALUES (?,?,?)",
                                   [(turn_id, kind, ref) for kind, ref in refs])
-            self._sql.execute("UPDATE turns SET status=? WHERE id=?", (status, turn_id))
+            if sealing:
+                self._sql.execute(
+                    "DELETE FROM step_details WHERE turn_id=? AND NOT EXISTS "
+                    "(SELECT 1 FROM refs WHERE turn_id=step_details.turn_id "
+                    "AND kind='coding_step' AND ref_id=step_details.operation_id)",
+                    (turn_id,),
+                )
 
     def submission_turn(self, session_id: str, receipt: str) -> Turn | None:
         with self._lock:
@@ -326,7 +400,31 @@ class TerminalSessionStore:
 
     def add_ref(self, turn_id: str, kind: str, ref_id: str) -> None:
         with self._lock, self._sql:
-            self._sql.execute("INSERT OR IGNORE INTO refs VALUES (?,?,?)", (turn_id, kind, ref_id))
+            self._sql.execute(
+                "INSERT OR IGNORE INTO refs SELECT ?,?,? WHERE ? NOT IN ('operation','coding_step','human_request') "
+                "OR NOT EXISTS (SELECT 1 FROM refs WHERE turn_id=? AND kind='sealed_at')",
+                (turn_id, kind, ref_id, kind, turn_id),
+            )
+
+    def step_in_window(
+        self, session_id: str, operation_id: str, started_at: str, completed_at: str | None,
+        *, turn_id: str | None = None, turn_end: Callable[[Turn], str | None] | None = None,
+    ) -> bool:
+        """Check an indexed tool receipt against its session and the original turn interval."""
+        if not started_at or completed_at is None or completed_at < started_at:
+            return False
+        with self._lock:
+            row = self._sql.execute(
+                "SELECT t.* FROM refs r JOIN turns t ON t.id=r.turn_id "
+                "WHERE r.kind='coding_step' AND r.ref_id=? AND t.session_id=? AND t.created_at<=? "
+                "AND (? IS NULL OR t.id=?) AND NOT EXISTS "
+                "(SELECT 1 FROM refs s WHERE s.turn_id=t.id AND s.kind='sealed_at' AND s.ref_id<?) LIMIT 1",
+                (operation_id, session_id, started_at, turn_id, turn_id, completed_at),
+            ).fetchone()
+        if row is None:
+            return False
+        end = turn_end(Turn(*row)) if turn_end else None
+        return end is None or completed_at <= end
 
     def refs(self, turn_id: str) -> list[tuple[str, str]]:
         with self._lock:
@@ -355,13 +453,17 @@ class TerminalSessionStore:
             context = flow.to_dict() if keep else {}
             digest = index_fingerprint(turn_id, operation_id, status, text, context)
             self._sql.execute(
-                "INSERT OR IGNORE INTO step_details VALUES (?,?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO step_details SELECT ?,?,?,?,?,?,? WHERE EXISTS "
+                "(SELECT 1 FROM refs WHERE turn_id=? AND kind='coding_step' AND ref_id=?)",
                 (operation_id, turn_id, status if keep else "unavailable", text if keep else None,
-                 json.dumps(context), digest, time.time()),
+                 json.dumps(context), digest, time.time(), turn_id, operation_id),
             )
             self._expire_patches()
 
-    def load_step(self, session_id: str, operation_id: str) -> tuple[str, str, DataFlowContext] | None:
+    def load_step(
+        self, session_id: str, operation_id: str, *, operation_times: tuple[str, str | None] | None = None,
+        turn_end: Callable[[Turn], str | None] | None = None,
+    ) -> tuple[str, str, DataFlowContext] | None:
         with self._lock, self._sql:
             self._expire_patches()
             row = self._sql.execute(
@@ -373,7 +475,10 @@ class TerminalSessionStore:
             context = json.loads(row[3])
             if index_fingerprint(row[0], operation_id, row[1], row[2], context) != row[4]:
                 return None
-            return row[1], row[2], DataFlowContext.from_dict(context)
+        if operation_times and not self.step_in_window(session_id, operation_id, *operation_times,
+                                                      turn_id=row[0], turn_end=turn_end):
+            return None
+        return row[1], row[2], DataFlowContext.from_dict(context)
 
     def save_patch(self, turn_id: str, text: str, flow: DataFlowContext) -> None:
         """Save the original boundary once; a later refresh may never replace it."""

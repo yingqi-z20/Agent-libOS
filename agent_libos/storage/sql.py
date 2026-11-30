@@ -14372,6 +14372,7 @@ class SQLRuntimeStore:
         root_operation_id: str | None = None,
         roots_only: bool = False,
         state: str | None = None,
+        started_through: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
     ) -> list[OperationRecord]:
@@ -14391,6 +14392,9 @@ class SQLRuntimeStore:
         if state is not None:
             clauses.append("state = ?")
             params.append(str(state))
+        if started_through is not None:
+            clauses.append("started_at <= ?")
+            params.append(started_through)
         if cursor is not None:
             cursor_row = self.get_operation(cursor)
             if cursor_row is None:
@@ -16349,6 +16353,7 @@ class SQLRuntimeStore:
         *,
         human: str | None = None,
         status: HumanRequestStatus | str | None = None,
+        created_through: str | None = None,
         limit: int | None = None,
         newest: bool = False,
     ) -> list[HumanRequest]:
@@ -16364,6 +16369,9 @@ class SQLRuntimeStore:
             selected_status = status.value if isinstance(status, HumanRequestStatus) else str(status)
             clauses.append("status = ?")
             params.append(selected_status)
+        if created_through is not None:
+            clauses.append("created_at <= ?")
+            params.append(created_through)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         direction = "DESC" if newest else "ASC"
         sql = f"SELECT * FROM human_requests{where} ORDER BY created_at {direction}, request_id {direction}"

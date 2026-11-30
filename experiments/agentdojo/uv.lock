@@ -8,6 +8,7 @@ version = "1.6.0"
 source = { editable = "../../" }
 dependencies = [
     { name = "jsonschema" },
+    { name = "markdown-it-py" },
     { name = "openai" },
     { name = "pathspec" },
     { name = "psutil" },
@@ -24,6 +25,7 @@ requires-dist = [
     { name = "httpx2", marker = "extra == 'mcp'", specifier = ">=2.5,<3" },
     { name = "jsonschema", specifier = ">=4.25.0,<5" },
     { name = "keyring", marker = "extra == 'mcp'", specifier = "==25.7.0" },
+    { name = "markdown-it-py", specifier = ">=4.2.0,<5" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = "==2.0.0" },
     { name = "openai", specifier = ">=2.52.0,<3" },
     { name = "opentelemetry-api", marker = "extra == 'mcp'", specifier = ">=1.28,<2" },

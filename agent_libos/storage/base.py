@@ -77,6 +77,8 @@ class RuntimeStore(Protocol):
     config: Any
     path: str
 
+    def terminal_history_identity(self) -> str | None: ...
+
     def close(self) -> None:
         ...
 

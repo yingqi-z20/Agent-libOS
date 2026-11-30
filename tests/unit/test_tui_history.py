@@ -13,6 +13,18 @@ from agent_libos.api.tui.history import History, project_runtime_path
 from agent_libos.config import DEFAULT_CONFIG
 from agent_libos.models.data_flow import DataFlowContext, DataLabels, DataSensitivity
 from agent_libos.models.exceptions import ValidationError
+from agent_libos.storage.tui_history import legacy_index_matches
+
+
+def test_legacy_index_inspection_preserves_missing_and_unreadable_databases(tmp_path: Path) -> None:
+    candidate = tmp_path / "history.sqlite"
+    with pytest.raises(ValidationError, match="private terminal session index"):
+        legacy_index_matches(candidate, "expected", set(), set())
+    assert not candidate.exists()
+    candidate.write_bytes(b"not a database")
+    with pytest.raises(ValidationError, match="private terminal session index"):
+        legacy_index_matches(candidate, "expected", set(), set())
+    assert candidate.read_bytes() == b"not a database"
 
 
 def test_session_history_reopens_original_turn_patch_and_refs(tmp_path: Path) -> None:
@@ -81,6 +93,78 @@ def test_command_admission_is_atomic_and_checked_on_retry(tmp_path: Path) -> Non
         assert history.project_pids() == ["actor"]
     finally:
         history.close()
+
+
+def test_seal_replaces_live_evidence_and_rejects_late_listener_writes(tmp_path: Path) -> None:
+    from contextlib import closing
+
+    from agent_libos.utils.ids import utc_now
+
+    with closing(History(tmp_path, "local")) as history:
+        history.set_trusted(True)
+        session = history.new_session("default")
+        turn = history.start_turn(session.id, "t1", "default")
+        for kind in ("operation", "coding_step", "human_request"):
+            history.add_ref(turn.id, kind, "outside")
+        history.add_ref(turn.id, "coding_step", "inside")
+        history.add_ref(turn.id, "user", "input")
+        flow = DataFlowContext()
+        for key in ("outside", "inside"):
+            history.save_step(turn.id, key, "succeeded", key, flow)
+        boundary = utc_now()
+        frozen = [("sealed_at", boundary), ("coding_step", "inside")]
+        history.seal_turn(turn.id, "awaiting_input", frozen)
+        for kind in ("operation", "coding_step", "human_request"):
+            history.add_ref(turn.id, kind, "outside")
+        history.save_step(turn.id, "outside", "succeeded", "late", flow)
+        assert set(history.refs(turn.id)) == {("user", "input"), *frozen}
+        assert history.load_step(session.id, "outside") is None
+        assert history.load_step(session.id, "inside") == ("succeeded", "inside", flow)
+
+
+def test_tool_detail_checks_frozen_interval_for_legacy_and_live_entries(tmp_path: Path, monkeypatch) -> None:
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from agent_libos.api.tui.tool_feedback import ToolFeedback
+    from agent_libos.utils.ids import utc_now
+
+    flow = DataFlowContext()
+    with closing(History(tmp_path, "local")) as history:
+        history.set_trusted(True)
+        session = history.new_session("default")
+        turn = history.start_turn(session.id, "t1", "default")
+        start, boundary, late = utc_now(), utc_now(), utc_now()
+        ops = {key: SimpleNamespace(pid="writer", started_at=start, completed_at=end)
+               for key, end in (("inside", boundary), ("crossing", late))}
+        runtime = SimpleNamespace(
+            uow=SimpleNamespace(evidence=SimpleNamespace(get_operation=ops.get)), config=DEFAULT_CONFIG,
+            authority_manifests=None, tools=SimpleNamespace(execution=SimpleNamespace(coding_result_listener=None)),
+        )
+        known_end = None
+        with closing(ToolFeedback(runtime, history, lambda _pid, _text, labels: labels,
+                                  turn_for=lambda _pid, _instant: turn, turn_end=lambda _turn: known_end)) as feedback:
+            monkeypatch.setattr(feedback, "_detail", lambda *_args: ("succeeded", "contents", flow))
+            result = SimpleNamespace(result_handle=SimpleNamespace(oid="result"))
+            for key in ops:
+                feedback.capture("writer", key, "edit_text_file", result, "succeeded")
+                assert feedback.is_live(session.id, key)
+            known_end = boundary
+            assert feedback.read(session.id, "crossing") is None
+            assert not feedback.is_live(session.id, "crossing")
+            ops["after"] = SimpleNamespace(pid="writer", started_at=late, completed_at=late)
+            feedback.capture("writer", "after", "edit_text_file", result, "succeeded")
+            assert ("coding_step", "after") not in history.refs(turn.id)
+            # Older index writers kept both references when the caller discovered the handoff late.
+            history.seal_turn(turn.id, "awaiting_input", [
+                ("sealed_at", boundary), ("coding_step", "inside"), ("coding_step", "crossing"),
+            ])
+            known_end = None
+            assert feedback.read(session.id, "inside") == ("succeeded", "contents", flow)
+            assert feedback.is_live(session.id, "inside")
+            assert feedback.read(session.id, "crossing") is None
+            assert not feedback.is_live(session.id, "crossing")
+            assert feedback.read("other-session", "inside") is None
 
 
 def test_project_identity_and_runtime_separate_session_history(tmp_path: Path) -> None:

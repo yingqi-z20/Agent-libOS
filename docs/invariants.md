@@ -33,7 +33,8 @@ longer defines.
 
 ## Current Invariant Groups
 
-- `coding-guidance-respects-data-flow-and-view`: Automatic guidance respects process and model clearance and reflects the current memory view after exec or checkpoint restore.
+- `workspace-search-patterns-respect-host-limits`: Workspace regex compilation has a size bound. Ignore-rule compilation and matching enforce the page limits before further files are visited.
+- `coding-guidance-respects-data-flow-and-view`: Automatic guidance requires process and model clearance, refreshes at the next human turn, and follows the active memory view after exec or checkpoint restore. A batch ends when a read discovers new scoped guidance.
 - `optional-coding-observations-preserve-finite-grants`: Automatic guidance, CLI snapshots and compound searches leave finite grants available for explicit single operations. Searches mark paths that require interactive approval as incomplete.
 - `interactive-model-change-rechecks-egress`: A parked PID keeps the labels of its historical context. Switching profiles checks the new model Sink before provider dispatch.
 - `interactive-coding-handoff`: A delivered Human reply and a matching unread-message wait seal each coding turn. Message IDs keep retries in their original turn, and the PID retains its cumulative resource budget. A restart releases the new PID for scheduling after the previous process tree finishes cleanup.

@@ -133,7 +133,7 @@ require neither ripgrep nor Deno.
 | Tool | Input and result |
 | --- | --- |
 | `glob_files` | Supply `pattern` such as `**/*.py` and an optional directory `path`. Project and subdirectory `.gitignore` rules apply. |
-| `grep_files` | Supply a literal `pattern`, or set `literal=false` for a timed regular expression. Narrow the scan with `path` and `include`. Matches carry a path, a one-based line number, and a bounded preview. |
+| `grep_files` | Supply a literal `pattern`, or set `literal=false` for the size-limited Rust regular expression engine. It supports grouping, alternation and repetition. Look-around and backreferences are unsupported. Narrow the scan with `path` and `include`. Matches carry a path, a one-based line number, and a bounded preview. |
 | `read_file_lines` | Supply `path`, `start_line`, and `count`. The result includes original line endings, per-line truncation markers, `next_line`, and the entire file's SHA-256. The Host's hard read limit applies. |
 | `edit_text_file` | Supply `path`, `expected_content_sha256`, a unique `old_text`, and its exact `new_text`. The conditional write returns a fresh digest and a bounded local diff. Re-read on a stale digest, ambiguous match, or concurrent save. |
 
@@ -147,6 +147,19 @@ coverage. Empty matches with `incomplete=false` establish that the search
 finished. An explicitly ignored root, unavailable rules, binary files, and
 scan limits appear in the reasons for a partial result.
 
+A cursor belongs to the same process, working directory and query. Resuming
+rechecks directory access and inherited ignore rules against the current
+workspace. When a page ends with `incomplete=true` and no cursor, inspect its
+reasons. Narrowing the directory can help when even the first eligible entry
+exceeds a time or scan budget. A directory provider that supplies only an
+initial bounded listing can leave the rest of a wide directory unsearchable.
+
+A subtree search can use its directory grant even when an ancestor's
+`.gitignore` is outside the grant. Results then report partial coverage.
+A symbolic link named `.gitignore` supplies no rules. The Host bounds
+rule length with `tools.coding_ignore_rule_max_chars` and bounds compiled
+rules per page with `tools.coding_ignore_max_chars` and `tools.coding_ignore_max_rules`.
+
 Directory listings and complete source reads use the remaining external read
 budget. Grep, line reads, and edit hunks count LF-delimited lines and preserve
 CRLF in source edits. Line reads defer a preview to the next page when only
@@ -154,14 +167,21 @@ the current page lacks room. To create a file, use `write_text_file` with
 `expected_content_sha256="missing"`. Deletions retain their separate approval.
 
 The process reads the root `AGENTS.md` with reusable read authority and
-within its remaining read budget. A targeted read or edit also checks ancestor
-directories for guidance under the same limits. Each
-bounded excerpt records its source path and version and carries the file's
-data-flow labels. User requests take priority. Verification uses the specified
+within its remaining read budget. Each new human turn rechecks previously
+visited guidance paths. Targeted reads complete before checking ancestor
+directories. When an authorized write discovers new scoped guidance, the
+process must review it before retrying. A read that discovers guidance in
+a multi-action response ends that batch so the next request can include it.
+Automatic guidance requires clearance to reach the selected model without a
+separate release. Each excerpt records its source path and version and carries
+the file's data-flow labels. User requests take priority. Verification uses the specified
 command, the applicable repository guidance, or the nearest project test
 configuration. Commands go through `run_shell_command` and Host shell policy.
 The exit review includes actual command status and its timing relative to the
-last edit. [Full tool schemas](tool_contracts.md)
+last observed edit. If the process or a descendant subsequently ran a shell
+command that could have changed the workspace, the earlier receipt reports
+`workspace_change_unknown`. Its recorded exit status remains available.
+[Full tool schemas](tool_contracts.md)
 
 ## On-Demand Tool Skills
 

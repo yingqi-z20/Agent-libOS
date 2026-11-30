@@ -99,7 +99,7 @@ class ProjectOperations:
         fs = self._workspace_resource
         return {
             "issued_by": "tui.host",
-            "metadata": {**metadata, "tui_project": self._project, "tui_role": "turn"},
+            "metadata": self._host_metadata("turn", metadata),
             "authorized_capabilities": [
                 _grant(self._config.runtime.default_human_resource, "write"),
                 _grant(fs, "read", "write"),
@@ -109,9 +109,20 @@ class ProjectOperations:
             "approval_policy": {"requestable_capabilities": [_grant(fs, "delete")]},
         }
 
+    def _host_metadata(self, role: str, values: dict[str, Any]) -> dict[str, Any]:
+        meta = {**values, "tui_project": self._project, "tui_role": role}
+        if self.history.postgres_index:
+            meta["tui_index"] = self.history.postgres_index
+        return meta
+
     def _owns_manifest(self, manifest: TaskAuthorityManifest | None) -> bool:
-        return bool(manifest and manifest.issued_by == "tui.host"
-                    and manifest.metadata.get("tui_project") == self._project)
+        if not manifest or manifest.issued_by != "tui.host" or manifest.metadata.get("tui_project") != self._project:
+            return False
+        if not self.history.postgres_index:
+            return True
+        if "tui_index" in manifest.metadata:
+            return manifest.metadata["tui_index"] == self.history.postgres_index
+        return self.history.owns_legacy_actor(manifest.metadata.get("tui_session"), manifest.pid)
 
     def owns_turn(self, manifest: TaskAuthorityManifest | None) -> bool:
         return self._owns_manifest(manifest) and manifest.metadata.get("tui_role") == "turn"
@@ -142,7 +153,7 @@ class ProjectOperations:
             goal=f"Host terminal {role}",
             authority_manifest={
                 "issued_by": "tui.host",
-                "metadata": {**metadata, "tui_project": self._project, "tui_role": role},
+                "metadata": self._host_metadata(role, metadata),
                 "authorized_capabilities": grants,
                 "permitted_effects": effects,
             },
@@ -156,12 +167,24 @@ class ProjectOperations:
 
     @property
     def existing_actor_pid(self) -> str | None:
-        return self._actor
+        with self._lock:
+            if self._actor and self._processes.get(self._actor).status not in self._processes.TERMINAL_STATUSES:
+                return self._actor
+            return None
 
     @property
     def actor_pid(self) -> str:
+        return self.workspace_actor()
+
+    def workspace_actor(self, *, renew: bool = False) -> str:
+        """Only an explicit workspace query can replace a stopped review helper."""
         with self._lock:
             self._require_trust()
+            if self._actor and self.existing_actor_pid is None:
+                if not renew:
+                    raise CapabilityDenied("Workspace helper stopped. Open a workspace diff to start a new one.")
+                self._retire(self._actor)
+                self._actor = None
             if self._actor is None:
                 self._actor = self._spawn_helper("workspace")
             return self._actor
@@ -215,6 +238,8 @@ class ProjectOperations:
             if not self._owns_manifest(manifest):
                 continue
             role = manifest.metadata.get("tui_role")
+            if not self.trusted and self.history.postgres_index and not self.history.trust_was_revoked:
+                continue  # An unconfirmed legacy index cannot withdraw another session's authority.
             if not self.trusted or (role in {"workspace", "command"} and process.pid not in waiting):
                 self._retire(process.pid)
 

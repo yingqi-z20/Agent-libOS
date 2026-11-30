@@ -47,7 +47,7 @@ from agent_libos.models import (
     ViewMode,
     process_state_to_mapping,
 )
-from agent_libos.models.exceptions import HumanApprovalRequired, LibOSError, NotFound, ProcessTerminalCleanupRequired
+from agent_libos.models.exceptions import HumanApprovalRequired, LibOSError, NotFound, ProcessError, ProcessTerminalCleanupRequired
 from agent_libos.models.exceptions import ValidationError as LibOSValidationError
 from agent_libos.models.task_runs import TaskRunStatus
 from agent_libos.modules import ModuleLoader
@@ -2363,7 +2363,7 @@ async def _advance_interactive_cli(runtime, args, state, human, queue, posted, r
     with interactive_coding(process, runtime.config.runtime.coding_image_id, human, args.message_channel, journal.guard):
         task = asyncio.create_task(runtime.scheduler.arun_until_idle(
             runtime.arun_process_once, max_quanta=1,
-            pids=coding_process_tree(runtime.uow.processes.list_child_processes, process.pid),
+            pids=lambda: coding_process_tree(runtime.uow.processes.list_child_processes, process.pid),
             cancel_inflight_on_budget_exhaustion=False))
     while not task.done():
         done, _ = await asyncio.wait({task}, timeout=runtime.scheduler.poll_interval_s)
@@ -5704,7 +5704,7 @@ def _coding_cli_command(runtime, parsed, state, human, channel) -> bool:
         journal = state.get("journal")
         try:
             detail = journal.review(state["pid"], parsed["body"]) if journal else "No coding turn selected"
-        except LibOSError:
+        except (LibOSError, UnicodeError):
             detail = "Turn review protected or unavailable"
         print(detail, file=sys.stderr, flush=True)
         return True
@@ -5723,6 +5723,9 @@ def _coding_cli_command(runtime, parsed, state, human, channel) -> bool:
         except LibOSValidationError as exc:
             print(str(exc), file=sys.stderr, flush=True)
             return True
+        except (ProcessError, OSError):
+            print("Restart did not complete. Retry /restart <new task>.", file=sys.stderr, flush=True)
+            return True
         if previous and previous.status == "running":
             # A matching mailbox wait can precede a report. Restart cancels
             # that PID even though the old turn never reached a handoff.
@@ -5733,10 +5736,19 @@ def _coding_cli_command(runtime, parsed, state, human, channel) -> bool:
         return True
     if command == "stop":
         target = runtime.process.get(state["pid"])
-        if stop_coding(runtime, target, human, channel):
-            state["stopped"] = target.pid
-            if journal := state.get("journal"):
-                journal.observe(target.pid)
+        try:
+            stopped = stop_coding(runtime, target, human, channel)
+        except ProcessError:
+            if runtime.process.get(target.pid).status in _TERMINAL_PROCESS_STATUSES:
+                state["stopped"] = state["announced"] = target.pid
+            print("Stop did not complete. Retry /stop to finish cleanup.", file=sys.stderr, flush=True)
+            return True
+        if not stopped:
+            print("No active coding turn to stop.", file=sys.stderr, flush=True)
+            return True
+        state["stopped"] = target.pid
+        if journal := state.get("journal"):
+            journal.observe(target.pid)
         return True
     return False
 

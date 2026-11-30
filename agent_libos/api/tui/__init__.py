@@ -10,15 +10,25 @@ from agent_libos import Runtime
 from agent_libos.config import AgentLibOSConfig
 from agent_libos.llm.user_profiles import UserLLMProfileStore
 from agent_libos.models.exceptions import ValidationError
+from agent_libos.storage.factory import validate_host_file_workspace_isolation
 from agent_libos.substrate import LocalResourceProviderSubstrate
 
 
 def _host_profiles(config: AgentLibOSConfig, workspace: Path) -> AgentLibOSConfig:
     profiles = UserLLMProfileStore(config=config)
-    if profiles.path.resolve().is_relative_to(workspace):
-        # A project may contain model-editable files. Only the Host can
-        # configure provider endpoints and credential environment names.
-        return config
+    # The project will receive write authority, including creation of a profile
+    # file that does not exist at launch. Check lexical and resolved ancestors.
+    validate_host_file_workspace_isolation(
+        profiles.path, workspace_root=workspace, description="Host LLM profile store",
+    )
+    try:
+        resolved = profiles.path.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValidationError("cannot verify Host LLM profile store isolation") from exc
+    if resolved != profiles.path:
+        validate_host_file_workspace_isolation(
+            resolved, workspace_root=workspace, description="Host LLM profile store",
+        )
     extra = profiles.load()
     if not extra:
         return config
@@ -72,7 +82,7 @@ def launch(
             trusted_modules=trusted_modules, trusted_module_sha256=trusted_module_sha256,
         )
         owned.callback(_close_runtime, runtime)
-        history = History(substrate.workspace_root, target, config=config)
+        history = History(substrate.workspace_root, target, config=config, runtime=runtime)
         owned.callback(history.close)
         workbench = Workbench(runtime, history)
         owned.callback(workbench.close)

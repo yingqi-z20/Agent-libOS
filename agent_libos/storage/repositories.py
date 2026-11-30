@@ -4190,6 +4190,7 @@ class EvidenceRepository(_RepositoryFacade):
         root_operation_id: str | None = None,
         roots_only: bool = False,
         state: str | None = None,
+        started_through: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
     ) -> list[OperationRecord]:
@@ -4201,6 +4202,7 @@ class EvidenceRepository(_RepositoryFacade):
             state=state,
             limit=limit,
             cursor=cursor,
+            **({"started_through": started_through} if started_through is not None else {}),
         )
 
     def update_operation(

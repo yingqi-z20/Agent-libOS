@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from threading import RLock
@@ -16,6 +17,7 @@ from agent_libos.models import (
 )
 from agent_libos.models.exceptions import LibOSError, ValidationError
 from agent_libos.utils.ids import new_id
+from .interactive_coding import coding_process_tree
 from .tui.errors import WorkbenchInputError
 from .tui.history import History, Turn, index_fingerprint
 from .tui.presentation import TuiPresentation
@@ -35,12 +37,15 @@ class CliCodingTurns:
         self._human = human
         self._channel = channel
         self._get_operation = runtime.uow.evidence.get_operation
+        self._operations = runtime.operations
         self._get_process = runtime.process.get
+        self._scope = partial(coding_process_tree, runtime.uow.processes.list_child_processes)
         self._transaction = runtime.uow.transaction
         self._manifest = runtime.authority_manifests.get_for_process
         self._coding_image = runtime.config.runtime.coding_image_id
         self._snapshot = partial(capture_snapshot, runtime)
         self._has_limit = runtime.resources.has_limit
+        self._observe_resources = runtime.resources.cli_workspace_observation
         self._require = runtime.capability.require
         self._root = runtime.filesystem.resource_for(".")
         self._git = runtime.git.repository_resource
@@ -57,14 +62,15 @@ class CliCodingTurns:
         self._profile_identity = runtime.llms.profile_identity_sha256
         self._classify = runtime.data_flow.classify_egress_snapshot
         self.guard = RLock()
-        self.history = History(runtime.workspace_root, db, config=runtime.config,
+        self.history = History(runtime.workspace_root, db, config=runtime.config, runtime=runtime,
                                index_scope=index_fingerprint("cli", human, channel))
         # This separate index may retain authorized receipts. Project authority
         # always comes from the selected CLI PID's actual grants.
         self.history.set_trusted(True)
         self.evidence = TurnEvidence(runtime, self.history, human=human, channel=channel)
         self.display = TuiPresentation(runtime, human=human, display_channel=runtime.config.runtime.terminal_channel)
-        self.feedback = ToolFeedback(runtime, self.history, self.display.snapshot_tool_display, turn_for=self._owner)
+        self.feedback = ToolFeedback(runtime, self.history, self.display.snapshot_tool_display,
+                                     turn_for=self._owner, turn_end=self.evidence.turn_end)
         self.before: dict[str, Snapshot | None] = {}
         self.session_id: str | None = None
         self.selected: str | None = None
@@ -79,8 +85,9 @@ class CliCodingTurns:
             self._goal_snapshots.clear()
 
     def _owner(self, pid: str, instant: str) -> Turn | None:
-        if self.selected == pid and self.session_id:
-            return self.history.turn_at(self.session_id, pid, instant)
+        root = self.selected
+        if root and self.session_id and (pid == root or pid in self._scope(root)):
+            return self.history.turn_at(self.session_id, root, instant)
         return None
 
     def _capture(self, turn: Turn, before: Snapshot | None = None) -> Snapshot | None:
@@ -89,20 +96,31 @@ class CliCodingTurns:
             if self._has_limit(pid, "max_external_read_bytes"):
                 self.history.add_ref(turn.id, "snapshot_skipped", "finite_read_budget")
                 return None
-            with reusable_capabilities_only():
+            if any(self._has_limit(pid, limit) for limit in (
+                "max_subprocess_wall_seconds", "max_subprocess_cpu_seconds", "max_subprocess_memory_bytes",
+            )):
+                self.history.add_ref(turn.id, "snapshot_skipped", "finite_subprocess_budget")
+                return None
+            with (self._operations.detached(),
+                  self._operations.scope(kind="runtime", actor="cli.host", pid=pid, name="cli.workspace_snapshot"),
+                  self._observe_resources(pid),
+                  reusable_capabilities_only()):
                 for resource in (self._root, self._git):
                     decision = self._require(pid, resource, "read", consume=False)
                     if decision.consume_capability_id is not None:
                         return None
                 return self._snapshot(pid, baseline=before)
-        except (LibOSError, OSError):
+        except (LibOSError, OSError, UnicodeError):
             return None
 
     def _patch(self, turn: Turn) -> LabeledText:
         before = self.before.get(turn.id)
         after = self._capture(turn, before) if before is not None else None
-        if ("snapshot_skipped", "finite_read_budget") in self.history.refs(turn.id):
+        refs = self.history.refs(turn.id)
+        if ("snapshot_skipped", "finite_read_budget") in refs:
             return LabeledText("[turn baseline unavailable: finite external read budget]", DataFlowContext())
+        if ("snapshot_skipped", "finite_subprocess_budget") in refs:
+            return LabeledText("[turn baseline unavailable: finite subprocess budget]", DataFlowContext())
         return turn_diff(before, after)
 
     def _goal(self, pid: str, oid: str) -> tuple[str, DataFlowContext] | None:
@@ -205,16 +223,14 @@ class CliCodingTurns:
                 turn = self.history.get_turn(turn.id)
             if turn.status == "awaiting_input" or turn.status in {s.value for s in _TERMINAL}:
                 return turn
-            if p.status in _TERMINAL:
-                status, refs = p.status.value, [("sealed_at", p.updated_at)]
-            else:
-                refs = self.evidence.handoff(turn, p)
-                if not refs:
-                    return turn
-                status = "awaiting_input"
+            refs = self.evidence.boundary(turn, p)
+            if not refs:
+                return turn
+            status = p.status.value if p.status in _TERMINAL else "awaiting_input"
             patch = self._patch(turn)
             self.history.save_patch(turn.id, patch.text, patch.flow)
-            self.history.seal_turn(turn.id, status, refs + self.evidence.freeze(turn, [pid]))
+            refs.extend(self.evidence.freeze(turn, self._scope(pid), through=dict(refs)["sealed_at"]))
+            self.history.seal_turn(turn.id, status, refs)
             self.before.pop(turn.id, None)
             return self.history.get_turn(turn.id)
 
@@ -268,8 +284,14 @@ class CliCodingTurns:
     def summaries(self) -> list[dict]:
         turns = self.history.turns(self.session_id) if self.session_id else []
         return [{"turn": i, "id": t.id, "pid": t.pid, "status": t.status,
-                 "coding_steps": [ref for kind, ref in self.history.refs(t.id) if kind == "coding_step"]}
+                 "coding_steps": list(self._coding_steps(t))}
                 for i, t in enumerate(turns, 1)]
+
+    def _coding_steps(self, turn: Turn) -> Iterator[str]:
+        for kind, key in self.history.refs(turn.id):
+            if kind == "coding_step" and (op := self._get_operation(key)) is not None:
+                if self.history.step_in_window(turn.session_id, key, op.started_at, op.completed_at, turn_id=turn.id):
+                    yield key
 
     def review(self, pid: str, number: str) -> str:
         turn = self.observe(pid)
@@ -289,14 +311,13 @@ class CliCodingTurns:
             lines.append(self.display.display(pid, *patch))
         else:
             lines.append("Turn patch unavailable under Host retention")
-        for kind, ref in self.history.refs(turn.id):
-            if kind == "coding_step":
-                detail = self.feedback.read(turn.session_id, ref)
-                if detail:
-                    status, text, flow = detail
-                    lines.append(self.display.display(pid, f"{status}\n{text}", flow))
-                else:
-                    op = self._get_operation(ref)
-                    status = op.outcome.value if op and op.outcome else "unconfirmed"
-                    lines.append(f"{ref} · {status} · result unavailable")
+        for ref in self._coding_steps(turn):
+            detail = self.feedback.read(turn.session_id, ref)
+            if detail:
+                status, text, flow = detail
+                lines.append(self.display.display(pid, f"{status}\n{text}", flow))
+            else:
+                op = self._get_operation(ref)
+                status = op.outcome.value if op and op.outcome else "unconfirmed"
+                lines.append(f"{ref} · {status} · result unavailable")
         return terminal_safe_text("\n".join(lines), multiline=True)

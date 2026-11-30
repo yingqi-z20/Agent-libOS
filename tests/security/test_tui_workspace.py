@@ -53,6 +53,8 @@ def test_git_preimage_requires_read_and_preserves_lineage(tmp_path: Path, monkey
         with pytest.raises(CapabilityDenied):
             runtime.git.worktree_crlf_paths(observer, ["file"])
         with pytest.raises(CapabilityDenied):
+            runtime.git.worktree_encodings(observer, ["file"])
+        with pytest.raises(CapabilityDenied):
             runtime.git.worktree_tracks_file_mode(observer)
         readonly = runtime.process.spawn(goal="read without diff authority")
         runtime.capability.issue_trusted(readonly, "git:workspace", ["read"], issued_by="host")
@@ -78,11 +80,15 @@ def test_git_preimage_requires_read_and_preserves_lineage(tmp_path: Path, monkey
         with runtime.data_flow.activate(DataFlowContext()):
             runtime.git.worktree_crlf_paths(observer, ["file"])
             assert runtime.data_flow.current_context().labels.sensitivity.value == "secret"
+        with runtime.data_flow.activate(DataFlowContext()):
+            assert runtime.git.worktree_encodings(observer, ["file"]) == {}
+            assert runtime.data_flow.current_context().labels.sensitivity.value == "secret"
         records = runtime.audit.trace()
         assert any(r.action == "primitive.git.diff" and r.decision.get("paths_only") for r in records)
         assert any(r.actor == readonly and r.target == "git:workspace"
                    and r.decision.get("allowed") is False for r in records)
         assert any(r.action == "primitive.git.worktree_crlf_paths" and r.actor == observer for r in records)
+        assert any(r.action == "primitive.git.worktree_encodings" and r.actor == observer for r in records)
         assert any(r.action == "primitive.git.read_commit_file" and r.actor == observer for r in records)
         assert any(r.target == "git:workspace" and r.decision.get("allowed") is False for r in records)
     finally:

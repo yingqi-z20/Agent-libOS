@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from contextlib import closing
 
 import pytest
 
@@ -8,6 +9,7 @@ from agent_libos import Runtime
 from agent_libos.api.tui.history import History
 from agent_libos.api.tui.operations import ProjectOperations, parse_command
 from agent_libos.api.tui.presentation import TuiPresentation
+from agent_libos.config import DEFAULT_CONFIG
 from agent_libos.models.exceptions import CapabilityDenied, ValidationError
 from agent_libos.substrate import LocalResourceProviderSubstrate
 from tests.support.checkpoints import ClassifiedShellProvider
@@ -84,6 +86,52 @@ def test_approved_command_publishes_gated_output_once(workbench):
     assert shell.calls == [["pytest", "-q"]]
     assert history.get_command("cmd").output_request_id
     assert any(row.action == "primitive.shell.run" for row in rt.audit.trace())
+
+
+def test_only_an_explicit_workspace_query_renews_a_stopped_helper(workbench):
+    rt, _, ops, _, _, _ = workbench
+    ops.set_trusted(True)
+    first = ops.actor_pid
+    rt.process.cancel(first, "review ended")
+    before = len(rt.process.list())
+    assert ops.existing_actor_pid is None
+    with pytest.raises(CapabilityDenied, match="Workspace helper stopped"):
+        _ = ops.actor_pid
+    assert len(rt.process.list()) == before
+    fresh = ops.workspace_actor(renew=True)
+    assert fresh != first and ops.actor_pid == fresh
+    assert rt.process.get(fresh).resource_budget == rt.process.get(first).resource_budget
+    assert not rt.capability.check(first, rt.filesystem.resource_for("a"), "read")
+    assert rt.capability.check(fresh, rt.filesystem.resource_for("a"), "read")
+    ops.set_trusted(False)
+    with pytest.raises(CapabilityDenied):
+        ops.workspace_actor(renew=True)
+
+
+@pytest.mark.parametrize("limit", ["max_external_read_bytes", "max_subprocess_wall_seconds",
+                                  "max_subprocess_cpu_seconds", "max_subprocess_memory_bytes"])
+def test_automatic_workspace_snapshots_preserve_capped_helper_budgets(tmp_path, monkeypatch, limit):
+    from agent_libos.api.tui.controller import Workbench
+    from agent_libos.api.tui.workspace import LabeledText
+    from agent_libos.models import DataFlowContext
+
+    config = replace(DEFAULT_CONFIG, process=replace(DEFAULT_CONFIG.process, **{limit: 8192}))
+    substrate = LocalResourceProviderSubstrate(tmp_path)
+    substrate.human.output_sink = lambda _text: None
+    with closing(Runtime.open("local", config=config, substrate=substrate)) as rt, closing(
+        History(tmp_path, "local", config=config)
+    ) as history, closing(Workbench(rt, history)) as bench:
+        bench.set_trust(True)
+        monkeypatch.setattr(bench, "_schedule", lambda _turn: None)
+        monkeypatch.setattr(bench, "_snapshot_workspace", lambda *a, **kw: pytest.fail("automatic snapshot"))
+        turn_id = bench.submit("inspect a project")
+        bench.stop()
+        assert "finite workspace helper budget" in bench.diff("turn", turn_id)
+        pid = bench.operations.actor_pid
+        monkeypatch.setattr(bench, "_git_diff", lambda actor: LabeledText(actor, DataFlowContext()))
+        assert bench.diff("workspace") == pid
+        usage = rt.process.get(pid).resource_usage
+        assert usage.external_read_bytes == 0 and usage.subprocess_wall_seconds == 0
 
 
 def test_host_helpers_do_not_run_agent_quanta(workbench):

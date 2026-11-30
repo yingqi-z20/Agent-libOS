@@ -11,7 +11,6 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping, TYPE_CHECKING
 
 from agent_libos.config import DEFAULT_CONFIG, AgentLibOSConfig
-from agent_libos.config.defaults import is_coding_image
 from agent_libos.skills import get_builtin_skill_catalog
 from agent_libos.models.exceptions import (
     CapabilityDenied,
@@ -33,7 +32,8 @@ from agent_libos.llm.client import (
     llm_error_internal_observation,
 )
 from agent_libos.llm.interactive import (
-    ATTACHED_MODE, CODING_COMPLETION_CONTRACT, ONE_SHOT_MODE, coding_root, conversation_for,
+    ATTACHED_MODE, CODING_COMPLETION_CONTRACT, ONE_SHOT_MODE, coding_root, conversation_for, workspace_coding_process,
+    InteractiveModelCallNotStarted, interactive_model_request,
 )
 from agent_libos.llm.action_parser import parse_json_action
 from agent_libos.llm.context_memory import (
@@ -433,10 +433,12 @@ class LLMProcessExecutor:
         host_semantic_result_observer: Callable[..., None] | None = None,
         file_resource_resolver: Callable[[str], str] | None = None,
         load_project_guidance: Callable[[str], bool] | None = None,
+        scoped_guidance_revision: Callable[[str], object | None] | None = None,
     ) -> None:
         self.config = config or DEFAULT_CONFIG
         self._file_resource_resolver = file_resource_resolver
         self._load_project_guidance = load_project_guidance
+        self._scoped_guidance_revision = scoped_guidance_revision
         self._unit_of_work = unit_of_work
         self._processes = unit_of_work.processes
         self._objects = unit_of_work.objects
@@ -2689,7 +2691,7 @@ class LLMProcessExecutor:
         )
 
     def _prepare_project_memory_view(self, pid: str, process: Any) -> Any:
-        if is_coding_image(process.image_id, self.config.runtime.coding_image_id) and self._load_project_guidance:
+        if workspace_coding_process(process, self.config.runtime.coding_image_id) and self._load_project_guidance:
             if self._load_project_guidance(pid):
                 process = self._process.get(pid)
         return self._ensure_process_memory_view(pid, process)
@@ -3327,8 +3329,15 @@ class LLMProcessExecutor:
         stop_reason = "completed"
         stopped_action: dict[str, Any] | None = None
         stopped_result: dict[str, Any] | None = None
+        revision = self._scoped_guidance_revision
+        if revision and not workspace_coding_process(self._process.get(pid), self.config.runtime.coding_image_id):
+            revision = None
+        initial_revision = revision(pid) if revision else None
 
         for action_index, action in enumerate(actions):
+            if action_index and revision and revision(pid) != initial_revision:
+                stop_reason = "project_guidance_changed"
+                break
             tool_call_context = self._completion_tool_call_context(
                 completion,
                 index=action_index,
@@ -5893,13 +5902,14 @@ class LLMProcessExecutor:
                     state.pid,
                     response_scope_fingerprint,
                 )
-                completion = await self._invoke_prepared_llm_request(state)
+                with interactive_model_request():
+                    completion = await self._invoke_prepared_llm_request(state)
                 self._assert_task_run_request_scope_current(
                     state.pid,
                     response_scope_fingerprint,
                     settlement=True,
                 )
-            except _ContextManagementHandled:
+            except (_ContextManagementHandled, InteractiveModelCallNotStarted):
                 # No Provider request was attempted, so do not charge or persist a
                 # synthetic failed LLM call for host-side maintenance/waiting.
                 raise

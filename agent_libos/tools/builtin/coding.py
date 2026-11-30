@@ -24,15 +24,21 @@ class SearchCursor(BaseModel):
 
 
 class GlobArgs(_WorkspaceFilesystemArgs):
-    pattern: str = Field(min_length=1, max_length=512, description="Filename glob, e.g. **/*.py.")
+    pattern: str = Field(
+        min_length=1, max_length=_LIMITS.coding_search_pattern_max_chars,
+        description="Filename glob, e.g. **/*.py.",
+    )
     path: str = Field(default=".", description="Search directory relative to the process cwd.")
     limit: int = Field(default=_LIMITS.coding_search_page_size, ge=1)
     cursor: SearchCursor | None = Field(default=None, description="Copy the previous page's cursor to continue.")
 
 
 class GrepArgs(GlobArgs):
-    pattern: str = Field(min_length=1, max_length=512, description="Text or a regular expression to find.")
-    include: str = Field(default="**/*", min_length=1, max_length=512)
+    pattern: str = Field(
+        min_length=1, max_length=_LIMITS.coding_search_pattern_max_chars,
+        description="Text or a regular expression to find.",
+    )
+    include: str = Field(default="**/*", min_length=1, max_length=_LIMITS.coding_search_pattern_max_chars)
     literal: bool = True
     case_sensitive: bool = True
 

@@ -114,15 +114,10 @@ print(json.dumps({key: implementation(test) for key, test in discover().items()}
 def _new_test_ids(before: dict[str, str | None] | None, after: dict[str, str | None] | None) -> list[str]:
     if before is None or after is None:
         return []
-    added = after.keys() - before.keys()
-    removed = {before[key] for key in before.keys() - after.keys()}
-    if not removed:
-        return sorted(added)
-    # A vanished implementation can reappear under a different method, class
-    # or module name. Only credit candidates we can distinguish from it.
-    if None in removed:
+    baseline = set(before.values())
+    if None in baseline:
         return []
-    return sorted(key for key in added if after[key] is not None and after[key] not in removed)
+    return sorted(key for key in after.keys() - before.keys() if after[key] and after[key] not in baseline)
 
 
 def verify(project: Path, receipts: list, before_ids: dict[str, str | None] | None) -> dict[str, bool]:

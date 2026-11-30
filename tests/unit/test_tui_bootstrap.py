@@ -24,8 +24,25 @@ def test_tui_loads_user_models_before_open_without_altering_host_config(tmp_path
         _host_profiles(DEFAULT_CONFIG, project)
 
 
-def test_project_writable_profile_file_cannot_configure_provider(tmp_path: Path, monkeypatch):
-    store = UserLLMProfileStore(tmp_path / "profiles.json")
-    store.path.write_text("untrusted profile", encoding="utf-8")
+@pytest.mark.parametrize("existing", [True, False])
+def test_project_writable_profile_store_rejected_before_runtime_open(tmp_path: Path, monkeypatch, existing):
+    store = UserLLMProfileStore(tmp_path / "settings" / "profiles.json")
+    if existing:
+        store.path.parent.mkdir()
+        store.path.write_text("untrusted profile", encoding="utf-8")
     monkeypatch.setattr("agent_libos.api.tui.UserLLMProfileStore", lambda **kwargs: store)
-    assert _host_profiles(DEFAULT_CONFIG, tmp_path) is DEFAULT_CONFIG
+    with pytest.raises(ValidationError, match="Host LLM profile store must be outside"):
+        _host_profiles(DEFAULT_CONFIG, tmp_path)
+
+
+def test_tui_rejects_profile_file_pointing_to_future_project_file(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    alias = tmp_path / "profiles.json"
+    try:
+        alias.symlink_to(project / "future-profiles.json")
+    except OSError:
+        pytest.skip("file symlinks unavailable")
+    monkeypatch.setattr("agent_libos.api.tui.UserLLMProfileStore", lambda **kwargs: UserLLMProfileStore(alias))
+    with pytest.raises(ValidationError, match="Host LLM profile store must be outside"):
+        _host_profiles(DEFAULT_CONFIG, project)

@@ -318,6 +318,7 @@ _TRUSTED_RESULT_DATACLASSES = frozenset(
         "agent_libos.models.data_flow.DataLabels",
         "agent_libos.models.data_flow.DataSourceRef",
         "agent_libos.models.git.GitCommit",
+        "agent_libos.models.git.GitCommitFile",
         "agent_libos.models.git.GitDiffResult",
         "agent_libos.models.git.GitOperationResult",
         "agent_libos.models.git.GitPatchArtifact",

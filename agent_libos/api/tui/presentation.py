@@ -27,6 +27,10 @@ if TYPE_CHECKING:
 
 def terminal_text(value: Any, *, multiline: bool = True) -> str:
     """Render untrusted data as literal text in a widget with markup disabled."""
+    if multiline and isinstance(value, str) and "\t" in value:
+        # Textual expands tabs in multiline widgets. Keep their layout available
+        # to Markdown, syntax highlighting and patch rendering.
+        return "\t".join(terminal_safe_text(part, multiline=True) for part in value.split("\t"))
     return terminal_safe_text(value, multiline=multiline)
 
 
@@ -102,10 +106,10 @@ class TuiPresentation:
             pending_only=pending_only,
         )
 
-    def view(self, request_id: str) -> dict[str, Any]:
+    def view(self, request_id: str, *, pending_only: bool = False) -> dict[str, Any]:
         human = self.human
         return human.present_request_view(
-            human.get(request_id), presentation="tui", provider=self.provider,
+            human.get(request_id), presentation="tui", provider=self.provider, pending_only=pending_only,
         )
 
     def history_output(self, pid: str, request_id: str) -> tuple[str, DataFlowContext] | None:
@@ -151,7 +155,9 @@ class TuiPresentation:
             view["request_id"], presentation="tui", decision=selected,
             expected_revision=view["revision"], preview_sha256=preview_sha256,
         )
-        return self.view(settled.request_id)
+        # The decision is acknowledged by its settled metadata. Re-presenting
+        # a new revision of a completed question could require another release.
+        return self.view(settled.request_id, pending_only=True)
 
     def publish(self, pid: str, text: str, context: DataFlowContext) -> str:
         """Publish a durable user-visible result through the existing Human primitive."""

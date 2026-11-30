@@ -388,3 +388,105 @@ def test_autocrlf_with_explicit_literal_exception(project):
     (root / "literal.raw").write_bytes(b"one\r\ntwo\r\n")
     subprocess.run(["git", "add", "."], cwd=root, check=True)
     assert runtime.git.worktree_crlf_paths(pid, ["converted", "literal.raw"]) == {"converted"}
+
+
+def test_attachment_uses_remaining_budget_for_a_complete_snapshot(project):
+    root, runtime, _ = project
+    pid = runtime.process.spawn(image=runtime.config.runtime.coding_image_id, goal="attach files",
+                                resource_budget={"max_external_read_bytes": 8192})
+    runtime.filesystem.grant_workspace(pid, ["read"], issued_by="host")
+    (root / "small").write_bytes(b"x")
+    (root / "other").write_bytes(b"y")
+    (root / "AGENTS.md").write_bytes(b"z" * 8191)
+    (root / "large").write_bytes(b"x" * 8192)
+    first, second = resolve_mentions(runtime, pid, "@small @other")
+    assert (first.content, second.content) == ("x", "y")
+    with pytest.raises(ValidationError, match="remaining external read budget"):
+        resolve_mentions(runtime, pid, "@large#1")
+
+
+def test_unrepresentable_directory_entry_keeps_snapshot_partial(project, monkeypatch):
+    from agent_libos.substrate.base import DirectoryEntrySnapshot
+
+    root, runtime, pid = project
+    (root / "ordinary").write_text("base", encoding="utf-8")
+    provider = runtime.filesystem.provider
+    list_directory = provider.list_directory
+
+    def list_with_unrepresentable(target, **options):
+        normal = list_directory(target, **options)
+        return [*normal, DirectoryEntrySnapshot("unrepresentable\udcff", "unrepresentable\udcff", "file", 3, "")]
+
+    monkeypatch.setattr(provider, "list_directory", list_with_unrepresentable)
+    before = capture_snapshot(runtime, pid)
+    assert before.partial and set(before.files) == {"ordinary"}
+    (root / "ordinary").write_text("change", encoding="utf-8")
+    patch = turn_diff(before, capture_snapshot(runtime, pid, baseline=before)).text
+    assert "[partial workspace snapshot]" in patch and "+change" in patch
+
+
+def _review_git(root, *args):
+    subprocess.run(["git", "-c", "user.name=Host", "-c", "user.email=host@example.test",
+                    "-c", "commit.gpgsign=false", *args], cwd=root, check=True, capture_output=True)
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="requires git")
+def test_adding_and_removing_nested_repository_preserves_neighboring_diff(project):
+    root, runtime, pid = project
+    _review_git(root, "init", "-q")
+    _review_git(root, "commit", "--allow-empty", "-qm", "initial")
+    normal = root / "normal.txt"
+    normal.write_text("before\n", encoding="utf-8")
+    before = capture_snapshot(runtime, pid)
+    normal.write_text("middle\n", encoding="utf-8")
+    nested = root / "nested"
+    nested.mkdir()
+    _review_git(nested, "init", "-q")
+    _review_git(nested, "commit", "--allow-empty", "-qm", "nested")
+    middle = capture_snapshot(runtime, pid, baseline=before)
+    added = turn_diff(before, middle).text
+    assert "+middle" in added and "[untracked nested repository appeared] nested/" in added
+    nested.rename(root.parent / "retired")
+    normal.write_text("after\n", encoding="utf-8")
+    after = capture_snapshot(runtime, pid, baseline=middle)
+    removed = turn_diff(middle, after).text
+    assert "+after" in removed and "[untracked nested repository no longer reported] nested/" in removed
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="requires git")
+@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("policy", ["text", "text=auto"])
+def test_turn_committing_encoded_file_compares_git_equivalent_text(project, changed, policy):
+    root, runtime, pid = project
+    _review_git(root, "init", "-q")
+    (root / ".gitattributes").write_text(f"*.ps1 {policy} working-tree-encoding=UTF-16LE\n", encoding="ascii")
+    _review_git(root, "add", ".gitattributes")
+    _review_git(root, "commit", "-qm", "attributes")
+    script = root / "script.ps1"
+    script.write_bytes("original\r\n".encode("utf-16-le"))
+    before = capture_snapshot(runtime, pid)
+    if changed:
+        script.write_bytes("replacement\r\n".encode("utf-16-le"))
+    _review_git(root, "add", "script.ps1")
+    _review_git(root, "commit", "-qm", "script")
+    delta = turn_diff(before, capture_snapshot(runtime, pid, baseline=before)).text
+    if changed:
+        assert "-original\n" in delta and "+replacement\n" in delta
+    else:
+        assert delta == "[no changes]"
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="requires git")
+def test_auto_crlf_for_current_text_replacing_binary_index(project):
+    root, runtime, pid = project
+    _review_git(root, "init", "-q")
+    (root / ".gitattributes").write_text("sample text=auto\n", encoding="ascii")
+    file = root / "sample"
+    file.write_bytes(b"binary\x00data\n")
+    _review_git(root, "add", ".")
+    _review_git(root, "commit", "-qm", "baseline")
+    file.write_bytes(b"regular\r\ntext\r\n")
+    before = capture_snapshot(runtime, pid)
+    _review_git(root, "add", "sample")
+    _review_git(root, "commit", "-qm", "current text")
+    assert turn_diff(before, capture_snapshot(runtime, pid, baseline=before)).text == "[no changes]"

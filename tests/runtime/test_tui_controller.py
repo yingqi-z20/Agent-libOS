@@ -1,5 +1,7 @@
 """Exercise turn admission and recovery without a network model or scheduler race."""
 
+import asyncio
+import threading
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import replace
@@ -13,7 +15,7 @@ from agent_libos.api.tui.controller import Workbench
 from agent_libos.api.tui.errors import SubmissionNotStarted, WorkbenchInputError
 from agent_libos.api.tui.history import History
 from agent_libos.config import DEFAULT_CONFIG
-from agent_libos.models import DataFlowOutcome, EventType, ProcessSignal, ProcessStatus
+from agent_libos.models import DataFlowOutcome, EventType, ProcessStatus
 from agent_libos.models.process import ResourceUsage
 from agent_libos.models.exceptions import ProcessError, ProcessMessageWaitRequired, ProcessWaitRequired
 from agent_libos.substrate import LocalResourceProviderSubstrate
@@ -50,9 +52,10 @@ def test_queue_dedup_and_stop_are_scoped_to_admitted_turn(
             assert bench.submit("also cover empty inputs", request_id="extra") == turn_id
             with pytest.raises(WorkbenchInputError, match="different message"):
                 bench.submit("conflicting content", request_id="extra")
+            assert bench.submit("//restart is the literal topic", request_id="literal") == turn_id
             inputs = [item["text"] for item in bench.snapshot()["items"] if item["kind"] == "user"]
-            assert inputs == ["first input", "also cover empty inputs"]
-            assert len([msg for msg in rt.messages.list(pid) if msg.body == inputs[-1]]) == 1
+            assert inputs == ["first input", "also cover empty inputs", "/restart is the literal topic"]
+            assert len([msg for msg in rt.messages.list(pid) if msg.body == "also cover empty inputs"]) == 1
             bench.stop()
             assert history.get_turn(turn_id).status == "killed"
             assert rt.process.get(foreign).status == ProcessStatus.RUNNABLE
@@ -158,6 +161,155 @@ def test_follow_up_after_lost_ack_uses_existing_runtime_message(
             bench.close()
 
 
+def test_reconnected_unretained_turn_shows_only_new_messages(tmp_path, monkeypatch):
+    monkeypatch.setattr(Workbench, "_schedule", lambda *_args: None)
+    with _runtime(tmp_path, retain=False) as (rt, history):
+        with closing(Workbench(rt, history)) as bench:
+            bench.set_trust(True)
+            turn = bench.submit("initial entry")
+            pid = history.get_turn(turn).pid
+            bench.submit("old supplement")
+            rt.human.output(pid, "old answer")
+        with closing(Workbench(rt, history)) as opened:
+            assert opened.submit("current supplement") == turn
+            rt.human.output(pid, "current answer")
+            visible = [row["text"] for row in opened.snapshot()["items"] if row["kind"] in {"user", "assistant"}]
+            assert visible == ["current supplement", "current answer"]
+            opened.stop()
+            assert [row["text"] for row in opened.snapshot()["items"] if row["kind"] in {"user", "assistant"}] == visible
+
+
+def test_turn_sealed_without_trust_keeps_output_reference(tmp_path, monkeypatch):
+    monkeypatch.setattr(Workbench, "_schedule", lambda *_args: None)
+    with _runtime(tmp_path) as (rt, history), closing(Workbench(rt, history)) as bench:
+        bench.set_trust(True)
+        turn = bench.submit("prepare notes")
+        output = rt.human.output(history.get_turn(turn).pid, "notes ready")
+        bench.set_trust(False)
+        bench._finish_turn(history.get_turn(turn))
+        assert ("human_request", output["request_id"]) in history.refs(turn)
+        assert not bench.snapshot()["items"]
+        bench.set_trust(True)
+        assert "notes ready" in [row["text"] for row in bench.snapshot()["items"]]
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_delayed_turn_seal_excludes_child_work_after_the_boundary(tmp_path, monkeypatch, terminal):
+    from tests.runtime.test_interactive_coding import _wait
+
+    monkeypatch.setattr(Workbench, "_schedule", lambda *_args: None)
+    with _runtime(tmp_path) as (rt, history), closing(Workbench(rt, history)) as bench:
+        bench.set_trust(True)
+        turn = history.get_turn(bench.submit("collect notes"))
+        child = rt.process.spawn_child(turn.pid, "helper")
+        rt.capability.grant(child, "human:owner", ["write"], issued_by="host")
+        before = rt.human.output(child, "in-window reply")["request_id"]
+        root_reply = rt.human.output(turn.pid, "handoff")["request_id"]
+        with rt.operations.scope(kind="tool_call", actor=child, pid=child, name="tool.edit_text_file") as crossing:
+            if terminal:
+                rt.process.cancel(turn.pid, "finished")
+            else:
+                _wait(rt, turn.pid)
+        after = rt.human.output(child, "later reply")["request_id"]
+        with rt.operations.scope(kind="tool_call", actor=child, pid=child, name="tool.run_shell_command") as late:
+            pass
+        # A child charge may update the terminal parent's process timestamp.
+        rt.resources.charge(child, {"external_read_bytes": 1}, source="test")
+        history.add_ref(turn.id, "coding_step", crossing.operation_id)
+        bench._finish_turn(turn)
+        refs = history.refs(turn.id)
+        assert ("human_request", before) in refs and ("human_request", root_reply) in refs
+        assert ("human_request", after) not in refs
+        assert not any(key in {crossing.operation_id, late.operation_id} for _, key in refs)
+        items = [row["text"] for row in bench.snapshot()["items"]]
+        assert "in-window reply" in items and "later reply" not in items
+
+
+def test_terminal_follow_up_records_definite_nondelivery(tmp_path, monkeypatch):
+    monkeypatch.setattr(Workbench, "_schedule", lambda *_args: None)
+    with _runtime(tmp_path) as (rt, history), closing(Workbench(rt, history)) as bench:
+        bench.set_trust(True)
+        turn = bench.submit("first")
+        pid = history.get_turn(turn).pid
+        original = rt.human.send_process_message
+
+        def finish_before_post(*args, **kwargs):
+            rt.process.cancel(pid, "turn completed")
+            return original(*args, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(rt.human, "send_process_message", finish_before_post)
+            with pytest.raises(SubmissionNotStarted):
+                bench.submit("next message", request_id="follow")
+        with pytest.raises(SubmissionNotStarted):
+            bench.submit("next message", request_id="follow")
+        assert bench.submit("next message", request_id="new") != turn
+        assert [message.body for message in rt.messages.list(pid, include_acked=True)] == ["first"]
+
+
+def test_detach_interrupts_pending_model_call_and_releases_runtime(tmp_path):
+    from agent_libos.api.interactive_coding import can_retry_model
+
+    project = tmp_path / "project"
+    project.mkdir()
+    db = tmp_path / "runtime.sqlite"
+    started = threading.Event()
+    interrupted = threading.Event()
+
+    class WaitingModel:
+        async def acomplete_action(self, messages, tools, **kwargs):
+            started.set()
+            try:
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=12)
+            except asyncio.CancelledError:
+                interrupted.set()
+                raise
+
+    substrate = LocalResourceProviderSubstrate(project)
+    with closing(Runtime.open(db, substrate=substrate)) as rt, closing(History(project, "local")) as history:
+        rt.llm.client = WaitingModel()
+        with closing(Workbench(rt, history)) as bench:
+            bench.set_trust(True)
+            turn = bench.submit("wait for model")
+            pid = history.get_turn(turn).pid
+            assert started.wait(5)
+            bench.begin_close()
+            assert interrupted.wait(2)
+        assert can_retry_model(rt, rt.process.get(pid))
+        assert len(rt.store.list_llm_calls(pid)) == 1
+    with closing(Runtime.open(db, substrate=LocalResourceProviderSubstrate(project))) as reopened:
+        assert can_retry_model(reopened, reopened.process.get(pid))
+
+
+def test_detach_before_model_dispatch_preserves_call_budget(tmp_path, monkeypatch):
+    from agent_libos.api.interactive_coding import can_retry_model
+
+    prepared = threading.Event()
+    resume = threading.Event()
+    with _runtime(tmp_path) as (rt, history):
+        rt.llm.client = object()
+        prepare = rt.llm._prepare_fresh_llm_request
+
+        async def pause_after_prepare(*args, **kwargs):
+            await prepare(*args, **kwargs)
+            prepared.set()
+            assert await asyncio.to_thread(resume.wait, 5)
+
+        monkeypatch.setattr(rt.llm, "_prepare_fresh_llm_request", pause_after_prepare)
+        with closing(Workbench(rt, history)) as bench:
+            bench.set_trust(True)
+            turn = bench.submit("prepare model request")
+            pid = history.get_turn(turn).pid
+            try:
+                assert prepared.wait(5)
+                bench.begin_close()
+            finally:
+                resume.set()
+        assert can_retry_model(rt, rt.process.get(pid))
+        assert not rt.store.list_llm_calls(pid)
+        assert rt.process.get(pid).resource_usage.llm_calls == 0
+
+
 def test_changed_attachment_version_is_marked_and_new_bytes_are_excluded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -206,9 +358,98 @@ def test_reopening_partial_admission_does_not_schedule_an_incomplete_goal(
             assert recovered.pid == pid
             assert recovered.status == "unknown"
             assert not scheduled
+            assert pid not in rt.scheduler.runnable_pids()
             assert not rt.store.list_llm_calls()
         finally:
             opened.close()
+
+
+@pytest.mark.parametrize("phase", ["attachments", "admitted"])
+def test_fresh_tui_admission_fences_every_scheduler_across_reopen(tmp_path, monkeypatch, phase):
+    project, state = tmp_path / "project", tmp_path / "host"
+    project.mkdir()
+    state.mkdir(mode=0o700)
+    scheduled = []
+    monkeypatch.setattr(Workbench, "_schedule", lambda _bench, turn_id: scheduled.append(turn_id))
+    with _workbench(project, state) as (bench, rt):
+        bench.set_trust(True)
+        def interrupted(*_args, **_kwargs):
+            turn = bench.history.boundary_turn(bench.history.active_session().id, latest=True)
+            assert rt.process.get(turn.pid).status == ProcessStatus.PAUSED
+            assert rt.scheduler.run_once(lambda _pid: pytest.fail("partial input was scheduled")) is None
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as fault:
+            if phase == "attachments":
+                fault.setattr(bench, "_add_files", interrupted)
+            else:
+                fault.setattr(rt.process, "resume", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                bench.submit("Review inputs", request_id="pending")
+        turn = bench.history.boundary_turn(bench.history.active_session().id, latest=True)
+        assert scheduled == []
+    with _workbench(project, state) as (bench, rt):
+        assert not rt.store.list_llm_calls()
+        if phase == "attachments":
+            assert bench.history.get_turn(turn.id).status == "unknown"
+            assert turn.pid not in rt.scheduler.runnable_pids()
+            assert scheduled == []
+        else:
+            assert turn.pid in rt.scheduler.runnable_pids()
+            assert bench.submit("Review inputs", request_id="pending") == turn.id
+            assert scheduled == [turn.id]
+
+
+@pytest.mark.parametrize("changed_credentials", [False, True])
+def test_postgres_history_migrates_bound_turns_and_preserves_pending_trust(tmp_path, monkeypatch, changed_credentials):
+    import shutil
+    from agent_libos.api.tui.history import _project_identity
+    from agent_libos.models.exceptions import ValidationError
+    from agent_libos.storage.tui_history import index_fingerprint
+
+    project = tmp_path / "project"
+    project.mkdir()
+    state = tmp_path / "host"
+    original = "postgresql://user:old@db/agents"
+    new = "postgres://user:new@db/agents"
+    scheduled = []
+    monkeypatch.setattr(Workbench, "_schedule", lambda _bench, turn_id: scheduled.append(turn_id))
+    with _runtime(project) as (rt, _history):
+        # A pre-upgrade index had a DSN-derived filename and ordinary project manifests.
+        with closing(History(project, tmp_path / "fixture.sqlite", state_dir=state)) as legacy:
+            with closing(Workbench(rt, legacy)) as workbench:
+                workbench.set_trust(True)
+                turn = legacy.get_turn(workbench.submit("Review the project"))
+            legacy_path = legacy.path
+        legacy_key = index_fingerprint(*_project_identity(project), "postgres", original)
+        legacy_path = legacy_path.rename(state / f"history-{legacy_key}.sqlite")
+        monkeypatch.setattr(rt.store, "terminal_history_identity", lambda: "10:20:30")
+        if changed_credentials:
+            duplicate = state / f"history-{index_fingerprint('second connection')}.sqlite"
+            shutil.copy(legacy_path, duplicate)
+            with pytest.raises(ValidationError, match="Multiple legacy terminal indexes"):
+                History(project, new, runtime=rt, state_dir=state)
+            assert rt.process.get(turn.pid).status == ProcessStatus.RUNNABLE
+            duplicate.rename(state / "ambiguous-index.backup")
+        with closing(History(project, new if changed_credentials else original, runtime=rt, state_dir=state)) as history:
+            assert history.get_turn(turn.id) == turn
+            assert history.trusted is not changed_credentials
+            with closing(Workbench(rt, history)) as reopened:
+                assert rt.process.get(turn.pid).status == ProcessStatus.RUNNABLE
+                if changed_credentials:
+                    assert scheduled == [turn.id]
+                    reopened.set_trust(True)
+                assert scheduled == [turn.id, turn.id]
+        with closing(History(project, new, runtime=rt, state_dir=state)) as history:
+            assert history.trusted and history.get_turn(turn.id)
+            original_path = history.path
+        # A same-named database in another cluster neither adopts the legacy trust
+        # nor retires unrelated processes when it opens a new private index.
+        monkeypatch.setattr(rt.store, "terminal_history_identity", lambda: "11:20:30")
+        with closing(History(project, original, runtime=rt, state_dir=state)) as other:
+            assert other.path != original_path and not other.trusted
+            with closing(Workbench(rt, other)):
+                assert rt.process.get(turn.pid).status == ProcessStatus.RUNNABLE
 
 
 def test_confirmed_unstarted_turn_preserves_its_receipt_across_reopen(
@@ -435,7 +676,7 @@ def test_retry_after_restart_dispatch_error_uses_the_admitted_pid(tmp_path, monk
 
 
 @pytest.mark.parametrize("reopen", [False, True])
-def test_restart_finds_the_claimed_pid_after_staging_and_cancellation_fail(tmp_path, monkeypatch, reopen):
+def test_restart_finds_paused_publication_after_lost_launch_response(tmp_path, monkeypatch, reopen):
     scheduled = []
     monkeypatch.setattr(Workbench, "_schedule", lambda _bench, key: scheduled.append(key))
     with _runtime(tmp_path) as (rt, history):
@@ -444,21 +685,20 @@ def test_restart_finds_the_claimed_pid_after_staging_and_cancellation_fail(tmp_p
             bench.set_trust(True)
             first = bench.submit("first task")
             bench.stop()
-            signal = rt.process.signal
+            spawn = rt.process.spawn
 
-            def fail_staging_signals(pid, selected, *args, **kwargs):
-                if selected in {ProcessSignal.PAUSE, ProcessSignal.CANCEL}:
-                    raise ProcessError("signal unavailable")
-                return signal(pid, selected, *args, **kwargs)
+            def lose_response(*args, **kwargs):
+                spawn(*args, **kwargs)
+                raise ProcessError("launch response unavailable")
 
             with monkeypatch.context() as fault:
-                fault.setattr(rt.process, "signal", fail_staging_signals)
-                with pytest.raises(ProcessError, match="signal unavailable"):
+                fault.setattr(rt.process, "spawn", lose_response)
+                with pytest.raises(ProcessError, match="launch response unavailable"):
                     bench.submit("/restart next task", request_id="first-attempt")
             candidate = history.boundary_turn(history.active_session().id, latest=True)
             assert candidate.status == "unknown" and candidate.pid is None
             published, = [p for p in rt.process.list() if bench._turn_binding(p.pid) == (candidate.session_id, candidate.id)]
-            assert published.status == ProcessStatus.RUNNING
+            assert published.status == ProcessStatus.PAUSED
             if reopen:
                 bench.close()
                 bench = Workbench(rt, history)
@@ -479,13 +719,14 @@ def test_unconfirmed_restart_cannot_retire_another_turn_from_its_index_refs(tmp_
         with closing(Workbench(rt, history)) as bench:
             bench.set_trust(True)
             first = history.get_turn(bench.submit("unrelated active turn"))
+            signals = rt.store.list_audit(action="process.signal", target=f"process:{first.pid}")
             other = history.start_turn(first.session_id, "unbound-restart", first.profile_id, kind="restart")
             history.bind_pid(other.id, first.pid)
             history.add_ref(other.id, "launch_turn", first.id)
         with closing(Workbench(rt, history)):
             assert history.get_turn(other.id).status == "unavailable"
             assert rt.process.get(first.pid).status == ProcessStatus.RUNNABLE
-            assert not rt.store.list_audit(action="process.signal", target=f"process:{first.pid}")
+            assert rt.store.list_audit(action="process.signal", target=f"process:{first.pid}") == signals
 
 
 def test_switching_sessions_invalidates_previous_approval_card(

@@ -335,6 +335,10 @@ PY
 | `tools.coding_search_page_size` | `int` | `50` | — |
 | `tools.coding_search_scan_bytes` | `int` | `8388608` | bytes |
 | `tools.coding_search_timeout_s` | `float` | `10.0` | seconds |
+| `tools.coding_search_pattern_max_chars` | `int` | `512` | characters |
+| `tools.coding_ignore_rule_max_chars` | `int` | `4096` | characters |
+| `tools.coding_ignore_max_chars` | `int` | `65536` | characters |
+| `tools.coding_ignore_max_rules` | `int` | `1024` | — |
 | `tools.coding_line_preview_chars` | `int` | `2000` | characters |
 | `tools.coding_read_lines` | `int` | `100` | — |
 

@@ -1315,7 +1315,7 @@ class GitPrimitive:
         if batch:
             yield batch
 
-    def _snapshot_paths(self, paths: Iterable[str]) -> tuple[bytes, ...]:
+    def _snapshot_paths(self, paths: Iterable[str], *, allow_empty: bool = False) -> tuple[bytes, ...]:
         selected = {}
         total = 0
         for number, path in enumerate(paths, 1):
@@ -1324,7 +1324,7 @@ class GitPrimitive:
             if number > self.config.git.status_entry_hard_limit or total > self.config.git.output_hard_limit_bytes:
                 raise GitError(GitErrorCode.OUTPUT_TOO_LARGE.value, "Git snapshot path limit exceeded")
             selected[raw] = None
-        if not selected:
+        if not selected and not allow_empty:
             raise ValidationError("at least one Git snapshot path is required")
         return tuple(selected)
 
@@ -1494,11 +1494,44 @@ class GitPrimitive:
 
         return self._read(pid, operation, read)
 
-    def worktree_crlf_paths(self, pid: str, paths: Iterable[str]) -> set[str]:
-        """Classify only selected dirty CRLF files using Git's index and EOL attributes."""
+    def worktree_encodings(self, pid: str, paths: Iterable[str]) -> dict[str, str]:
+        """Read Git's declared working-tree encodings without invoking conversion filters."""
         selected = self._snapshot_paths(paths)
+        operation = "worktree_encodings"
+
+        def read() -> tuple[dict[str, str], dict[str, Any]]:
+            listing = self._require_success(self._run(
+                ["check-attr", "-z", "--stdin", "working-tree-encoding"], worktree_id="main",
+                stdin=b"\0".join(selected) + b"\0", max_output_bytes=self.config.git.output_hard_limit_bytes,
+            ), operation)
+            parts = listing.stdout.split(b"\0")
+            if (len(parts) != 3 * len(selected) + 1 or parts[-1] or tuple(parts[:-1:3]) != selected
+                    or _sha256(listing.stdout) != listing.stdout_sha256
+                    or any(attr != b"working-tree-encoding" for attr in parts[1::3])):
+                raise GitError(GitErrorCode.COMMAND_FAILED.value, "incomplete Git encoding attributes")
+            encodings = {os.fsdecode(path): value.decode("ascii", errors="replace")
+                         for path, value in zip(selected, parts[2::3])
+                         if value not in {b"unspecified", b"unset"}}
+            return encodings, {"path_count": len(selected)}
+
+        return self._read(
+            pid, operation, read, extra={"path_count": len(selected), "paths_sha256": _sha256(b"\0".join(selected))},
+            flow_snapshot_resolver=lambda: self._git_read_lineage_snapshot(
+                worktree_id="main", include_index=True, include_worktree_tree=True,
+            ),
+            flow_lock_paths=(self._normalized_worktree_root("main") or ".",),
+        )
+
+    def worktree_crlf_paths(
+        self, pid: str, paths: Iterable[str], *, decoded_text_paths: Iterable[str] = (),
+    ) -> set[str]:
+        """Apply Git's EOL policy to raw CRLF paths and Host-decoded CRLF text."""
+        selected = self._snapshot_paths(paths)
+        decoded = set(self._snapshot_paths(decoded_text_paths, allow_empty=True))
+        if not decoded.issubset(selected):
+            raise ValidationError("decoded text paths must belong to the selected Git paths")
         operation = "worktree_crlf_paths"
-        def read() -> tuple[set[str], dict[str, Any]]:
+        def read() -> tuple[list[str], dict[str, Any]]:
             configured = self._run(["config", "--get", "core.autocrlf"], worktree_id="main")
             if configured.returncode not in (0, 1):
                 self._require_success(configured, operation)
@@ -1525,20 +1558,23 @@ class GitPrimitive:
                 # Git's automatic mode preserves binary files and files whose
                 # index representation already carries CRLF.
                 auto = b"text=auto" in policy or (not policy and autocrlf)
-                if (auto and worktree in {b"w/crlf", b"w/mixed"}
-                        and index not in {b"i/crlf", b"i/mixed", b"i/-text"}):
+                if (auto and (worktree in {b"w/crlf", b"w/mixed"} or path in decoded)
+                        and index not in {b"i/crlf", b"i/mixed"}):
                     normalized.add(os.fsdecode(path))
             state = self.provider.repository_state(worktree=self._worktree_path("main"))
-            return normalized, {"worktree_id": state.layout.worktree_id,
-                                "state_token": self._state_token(state).token}
+            return sorted(normalized), {"worktree_id": state.layout.worktree_id,
+                                        "state_token": self._state_token(state).token}
 
-        return self._read(
-            pid, operation, read, extra={"path_count": len(selected), "paths_sha256": _sha256(b"\0".join(selected))},
+        return set(self._read(
+            pid, operation, read, extra={
+                "path_count": len(selected), "paths_sha256": _sha256(b"\0".join(selected)),
+                "decoded_text_paths_sha256": _sha256(b"\0".join(sorted(decoded))),
+            },
             flow_snapshot_resolver=lambda: self._git_read_lineage_snapshot(
                 worktree_id="main", include_index=True, include_worktree_tree=True,
             ),
             flow_lock_paths=(self._normalized_worktree_root("main") or ".",),
-        )
+        ))
 
     def _bounded_output_limit(self, value: int | None, *, patch: bool = False) -> int:
         default = self.config.git.patch_max_bytes if patch else self.config.git.output_max_bytes
@@ -6735,8 +6771,13 @@ class GitPrimitive:
         return await self._async_call(self.read_commit_files, pid, commit_oid, paths,
                                       max_bytes=max_bytes, total_bytes=total_bytes)
 
-    async def aworktree_crlf_paths(self, pid: str, paths: Iterable[str]) -> set[str]:
-        return await self._async_call(self.worktree_crlf_paths, pid, paths)
+    async def aworktree_encodings(self, pid: str, paths: Iterable[str]) -> dict[str, str]:
+        return await self._async_call(self.worktree_encodings, pid, paths)
+
+    async def aworktree_crlf_paths(
+        self, pid: str, paths: Iterable[str], *, decoded_text_paths: Iterable[str] = (),
+    ) -> set[str]:
+        return await self._async_call(self.worktree_crlf_paths, pid, paths, decoded_text_paths=decoded_text_paths)
 
     async def aworktree_tracks_file_mode(self, pid: str) -> bool:
         return await self._async_call(self.worktree_tracks_file_mode, pid)

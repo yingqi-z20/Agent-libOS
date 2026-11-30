@@ -4,20 +4,25 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import fields, replace
+from threading import RLock
 from typing import Any, TYPE_CHECKING
 
 from agent_libos.llm.interactive import budget_stopped, budget_summary, coding_root, waiting_for_input
 from agent_libos.models import (
-    AgentProcess, CapabilityEffect, HostResumeProcessWait, ProcessSignal, ProcessStatus, ResourceBudget, TaskAuthorityManifest,
+    AgentProcess, CapabilityEffect, HostResumeProcessWait, ProcessStatus, ResourceBudget, TaskAuthorityManifest,
 )
 from agent_libos.models.exceptions import ProcessError, ValidationError
-from agent_libos.utils.ids import new_id
+from agent_libos.storage.tui_history import index_fingerprint
 
 if TYPE_CHECKING:
     from agent_libos import Runtime
     from agent_libos.runtime.process_manager import ProcessManager
 
 _TERMINAL = {ProcessStatus.EXITED, ProcessStatus.FAILED, ProcessStatus.KILLED}
+# Serialize selection and publication by concurrent CLI controllers.
+_CLI_RESTART_LOCK = RLock()
+# ProcessManager publishes a staged root in its first transition from CREATED.
+_STAGED_GENERATION = 1
 MODEL_RETRY_NOTICE = "Model request interrupted · /retry to continue this turn"
 
 
@@ -89,28 +94,57 @@ def _cancel_if_live(processes: ProcessManager, pid: str, reason: str) -> None:
             raise
 
 
-def stage_coding_restart(processes: ProcessManager, **launch: Any) -> tuple[str, int]:
-    """Hold a fresh root outside the scheduler until its predecessor has retired."""
-    successor, _ = processes.spawn_claimed(owner_id=new_id("coding_restart"), **launch)
-    try:
-        # The launch claim and then the pause each exclude ordinary quanta.
-        processes.signal(successor, ProcessSignal.PAUSE)
-        return successor, processes.get(successor).state_generation
-    except BaseException:
-        cancel_coding_tree(processes, successor, "Restart staging failed")
-        raise
-
-
 def stop_coding(runtime: Runtime, process: AgentProcess, human: str, channel: str) -> bool:
-    if not coding_root(process, runtime.config.runtime.coding_image_id) or process.status in _TERMINAL:
+    if not coding_root(process, runtime.config.runtime.coding_image_id):
         return False
     if waiting_for_input(process, human, channel):
         return False
-    cancel_coding_tree(runtime.process, process.pid, "Stopped from interactive CLI")
-    return True
+    # Retire each parent before enumerating its children. A failed child
+    # finalizer must not leave the selected root or its siblings runnable.
+    pending = [process.pid]
+    failures = []
+    stopped = False
+    for pid in pending:
+        current = runtime.process.get(pid)
+        if current.status not in _TERMINAL or runtime.process.terminal_cleanup_state(pid)["state"] != "completed":
+            stopped = True
+            try:
+                _cancel_if_live(runtime.process, pid, "Stopped from interactive CLI")
+            except ProcessError as exc:
+                failures.append(exc)
+        pending.extend(child.pid for child in runtime.process.list_children(pid))
+    if failures:
+        raise failures[0]
+    return stopped
+
+
+def _cli_restart_successor(runtime: Runtime, previous_pid: str, task_id: str) -> str | None:
+    for candidate in reversed(runtime.process.list()):
+        if candidate.parent_pid or candidate.pid == previous_pid:
+            continue
+        contract = runtime.authority_manifests.get_for_process(candidate.pid)
+        if not contract or contract.issued_by != "cli.interactive" or contract.metadata.get("previous_pid") != previous_pid:
+            continue
+        staged_task = contract.metadata.get("restart_task")
+        # A superseded candidate went directly from its initial pause to
+        # KILLED. A terminal successor that advanced must still deduplicate
+        # a retry if it finished before the CLI received its acknowledgement.
+        cancelled_before_resume = candidate.status == ProcessStatus.KILLED and candidate.state_generation == _STAGED_GENERATION + 1
+        if staged_task == task_id and not cancelled_before_resume:
+            return candidate.pid
+        if staged_task and candidate.status == ProcessStatus.PAUSED and candidate.state_generation == _STAGED_GENERATION:
+            cancel_coding_tree(runtime.process, candidate.pid, "Superseded interactive restart")
+        elif staged_task and candidate.status not in _TERMINAL:
+            raise ValidationError(f"A restart already advanced. Attach to its process: {candidate.pid}")
+    return None
 
 
 def restart_coding(runtime: Runtime, pid: str, task: str, human: str, channel: str) -> str:
+    with _CLI_RESTART_LOCK:
+        return _restart_coding(runtime, pid, task, human, channel)
+
+
+def _restart_coding(runtime: Runtime, pid: str, task: str, human: str, channel: str) -> str:
     if not isinstance(task, str) or not task.strip():
         raise ValidationError("Use /restart <new task>.")
     process = runtime.process.get(pid)
@@ -122,10 +156,14 @@ def restart_coding(runtime: Runtime, pid: str, task: str, human: str, channel: s
     original = runtime.authority_manifests.get_for_process(pid)
     if original is None:
         raise ValidationError("Original launch authority unavailable")
+    task_id = index_fingerprint(pid, task)
+    successor = _cli_restart_successor(runtime, pid, task_id)
+    if successor:
+        return _finish_cli_restart(runtime, pid, successor)
     approved = _renewable_launch_grants(runtime, original)
     manifest: dict[str, Any] = {
         "issued_by": "cli.interactive", "metadata": {
-            "previous_pid": pid, "session_root": original.metadata.get("session_root", pid),
+            "previous_pid": pid, "session_root": original.metadata.get("session_root", pid), "restart_task": task_id,
         },
         "authorized_capabilities": approved, "approval_policy": original.approval_policy,
         "data_flow_policy": original.data_flow_policy,
@@ -134,11 +172,22 @@ def restart_coding(runtime: Runtime, pid: str, task: str, human: str, channel: s
         manifest["expires_at"] = original.expires_at
     if original.permitted_effects is not None:
         manifest["permitted_effects"] = original.permitted_effects
-    return runtime.process.spawn(
+    successor = runtime.process.spawn(
         image=process.image_id, goal=task, resource_budget=_restart_budget(runtime, process.resource_budget),
         working_directory=process.working_directory, llm_profile_id=process.llm_profile_id, authority_manifest=manifest,
-        _before_publish=lambda: cancel_coding_tree(runtime.process, pid, "Explicit interactive restart"),
+        _publish_paused=True,
     )
+    return _finish_cli_restart(runtime, pid, successor)
+
+
+def _finish_cli_restart(runtime: Runtime, previous: str, successor: str) -> str:
+    process = runtime.process.get(successor)
+    # The publication commits the initial PAUSED generation atomically. Once
+    # another generation has taken over, an acknowledgement retry just attaches.
+    if process.status == ProcessStatus.PAUSED and process.state_generation == _STAGED_GENERATION:
+        cancel_coding_tree(runtime.process, previous, "Explicit interactive restart")
+        runtime.process.resume(successor, expected_state_generation=process.state_generation)
+    return successor
 
 
 def _restart_budget(runtime: Runtime, previous: ResourceBudget) -> ResourceBudget:

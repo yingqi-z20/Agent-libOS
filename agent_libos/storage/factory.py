@@ -234,7 +234,7 @@ def validate_store_target_workspace_isolation(
     )
     for path in paths:
         if path is not None:
-            _validate_sqlite_workspace_isolation(path, workspace_root=workspace_root)
+            validate_host_file_workspace_isolation(path, workspace_root=workspace_root)
     return resolved
 
 
@@ -255,16 +255,17 @@ def validate_runtime_store_workspace_isolation(
         if selected_path in {None, ":memory:"}:
             continue
         path = Path(str(selected_path))
-        _validate_sqlite_workspace_isolation(
+        validate_host_file_workspace_isolation(
             path,
             workspace_root=workspace_root,
         )
 
 
-def _validate_sqlite_workspace_isolation(
+def validate_host_file_workspace_isolation(
     path: Path,
     *,
     workspace_root: str | Path,
+    description: str = "persistent SQLite runtime store",
 ) -> None:
     """Compare ancestor identities so aliases cannot defeat containment."""
 
@@ -273,18 +274,18 @@ def _validate_sqlite_workspace_isolation(
         workspace_stat = os.stat(workspace)
     except (OSError, RuntimeError, ValueError) as exc:
         raise ValidationError(
-            "cannot verify local workspace identity for runtime-store isolation"
+            f"cannot verify local workspace identity for {description} isolation"
         ) from exc
     if not stat.S_ISDIR(workspace_stat.st_mode):
         raise ValidationError(
-            "cannot verify local workspace identity for runtime-store isolation"
+            f"cannot verify local workspace identity for {description} isolation"
         )
 
     try:
         current = _absolute_sqlite_target(path)
     except (OSError, RuntimeError, ValueError) as exc:
         raise ValidationError(
-            "cannot verify persistent SQLite runtime-store isolation"
+            f"cannot verify {description} isolation"
         ) from exc
 
     while True:
@@ -294,13 +295,13 @@ def _validate_sqlite_workspace_isolation(
             parent = current.parent
             if parent == current:
                 raise ValidationError(
-                    "cannot verify persistent SQLite runtime-store isolation"
+                    f"cannot verify {description} isolation"
                 )
             current = parent
             continue
         except (NotADirectoryError, OSError, ValueError) as exc:
             raise ValidationError(
-                "cannot verify persistent SQLite runtime-store isolation"
+                f"cannot verify {description} isolation"
             ) from exc
         break
 
@@ -308,7 +309,7 @@ def _validate_sqlite_workspace_isolation(
     while True:
         if (current_stat.st_dev, current_stat.st_ino) == workspace_identity:
             raise ValidationError(
-                "persistent SQLite runtime store must be outside the local workspace"
+                f"{description} must be outside the local workspace"
             )
         parent = current.parent
         if parent == current:
@@ -318,7 +319,7 @@ def _validate_sqlite_workspace_isolation(
             current_stat = os.stat(current)
         except (OSError, ValueError) as exc:
             raise ValidationError(
-                "cannot verify persistent SQLite runtime-store isolation"
+                f"cannot verify {description} isolation"
             ) from exc
 
 

@@ -18,7 +18,7 @@ from agent_libos.human.terminal import terminal_safe_text
 from agent_libos.models import DataFlowContext, GitErrorCode, GitStatusKind
 from agent_libos.models.exceptions import CapabilityDenied, GitError, NotFound
 
-from agent_libos.tools.coding_workspace import SourceError, read_source, source_lines
+from agent_libos.tools.coding_workspace import SourceError, read_coding_source, source_lines
 
 from .errors import WorkbenchInputError
 
@@ -44,6 +44,8 @@ _NO_REPO = {
     GitErrorCode.GIT_UNAVAILABLE.value,
     GitErrorCode.UNSUPPORTED_GIT_VERSION.value,
 }
+_UNICODE_ENCODINGS = {"utf8": "utf-8", "utf16": "utf-16", "utf16le": "utf-16-le", "utf16be": "utf-16-be",
+                      "utf32": "utf-32", "utf32le": "utf-32-le", "utf32be": "utf-32-be"}
 _OMIT_DIRECTORIES = frozenset({".git", ".venv", "node_modules", "__pycache__", ".pytest_cache"})
 
 
@@ -179,10 +181,7 @@ def resolve_mentions(runtime: Runtime, pid: str, text: str) -> list[Attachment]:
             raise WorkbenchInputError("too many file references")
         with runtime.data_flow.activate(runtime.data_flow.current_context()):
             try:
-                guidance = getattr(runtime, "coding_guidance", None)
-                if guidance is not None:
-                    guidance.target(pid, path, cwd=".")
-                file = read_source(runtime.filesystem, pid, path, ".", runtime.config.tools.filesystem_read_hard_limit_bytes)
+                file = read_coding_source(runtime, pid, path, ".")
                 content = file.text
                 if start is not None and end is not None:
                     rows, _ = file.window(start, end - start + 1, require_end=True)
@@ -195,6 +194,13 @@ def resolve_mentions(runtime: Runtime, pid: str, text: str) -> list[Attachment]:
             result.append(Attachment(
                 file.path, start, end, content, file.sha256, runtime.data_flow.current_context()
             ))
+    # Required attachments have first use of the caller's read budget. Scoped
+    # guidance has its own context and cannot relabel an unrelated attachment.
+    guidance = getattr(runtime, "coding_guidance", None)
+    if guidance:
+        for path in dict.fromkeys(item.path for item in result):
+            with runtime.data_flow.activate(runtime.data_flow.current_context()):
+                guidance.target(pid, path, cwd=".")
     return result
 
 
@@ -254,6 +260,7 @@ class Snapshot:
     files: dict[str, _File | None] = field(default_factory=dict)
     clean_before: dict[str, _File | None] = field(default_factory=dict)
     clean_after: set[str] = field(default_factory=set)
+    worktree_encodings: dict[str, str] = field(default_factory=dict)
     normalized_crlf: set[str] = field(default_factory=set)
     git: bool = False
     head: str | None = None
@@ -263,6 +270,7 @@ class Snapshot:
     partial: bool = False
     patch_limit: int = 0
     flow: DataFlowContext = field(default_factory=DataFlowContext)
+    unavailable_reason: str | None = None
 
     def comparable_to(self, previous: Snapshot) -> bool:
         if not self.stable or not previous.stable or self.git != previous.git:
@@ -273,6 +281,8 @@ class Snapshot:
 def _working_file(runtime: Runtime, pid: str, path: str, mode: str | None, limit: int) -> _File | None:
     if mode == "000000":
         return None
+    if path.endswith("/"):
+        return _File("040000", None, True)
     if limit <= 0 or mode in {"120000", "160000"}:
         return _File(mode, None, True)
     try:
@@ -345,7 +355,9 @@ def _capture_preimages(
     limit = runtime.config.gui.snapshot_collection_max_items
     selected = sorted(candidates)[:limit]
     for source, destination in ((before, after.clean_before), (after, after.files)):
-        missing = [path for path in selected if path not in source.files]
+        # An untracked nested repository is an opaque directory marker.
+        # Keep it in the review, outside the batch of pinned Git file paths.
+        missing = [path for path in selected if path not in source.files and not path.endswith("/")]
         if not missing or source.partial or not source.head:
             continue
         entries = runtime.git.read_commit_files(
@@ -369,10 +381,21 @@ def _normalize_worktree_files(runtime: Runtime, pid: str, snap: Snapshot, modes:
     if executable and not runtime.git.worktree_tracks_file_mode(pid):
         for path, item in executable.items():
             snap.files[path] = replace(item, mode="100644")
-    crlf = [path for path, item in snap.files.items()
-            if item and not item.incomplete and item.data and b"\r\n" in item.data]
-    if crlf:
-        snap.normalized_crlf = runtime.git.worktree_crlf_paths(pid, crlf)
+    observed = [path for path, item in snap.files.items() if item and item.data is not None and not item.incomplete]
+    if observed:
+        snap.worktree_encodings = runtime.git.worktree_encodings(pid, observed)
+    observed_crlf = {path for path in observed if b"\r\n" in snap.files[path].data}
+    decoded_text = set()
+    for path, encoding in snap.worktree_encodings.items():
+        data = _decode_worktree(snap.files[path].data, encoding)
+        if data and b"\r\n" in data:
+            observed_crlf.add(path)
+            # Git applies automatic EOL conversion after transcoding. Only
+            # assert text when the decoded bytes are unambiguously textual.
+            if not re.search(rb"[\x00-\x08\x0b-\x1f\x7f]", data.replace(b"\r\n", b"\n")):
+                decoded_text.add(path)
+    if observed_crlf:
+        snap.normalized_crlf = runtime.git.worktree_crlf_paths(pid, sorted(observed_crlf), decoded_text_paths=decoded_text)
 
 
 def capture_snapshot(runtime: Runtime, pid: str, *, baseline: Snapshot | None = None) -> Snapshot:
@@ -464,7 +487,36 @@ def _text_patch(path: str, old: _File | None, new: _File | None, mode_change: st
     return header + "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in rows)
 
 
+def _decode_worktree(data: bytes, encoding: str) -> bytes | None:
+    try:
+        codec = _UNICODE_ENCODINGS[encoding.lower().replace("-", "")]
+        return data.decode(codec).encode("utf-8")
+    except (KeyError, UnicodeError):
+        return None
+
+
+def _compare_with_blob(path: str, item: _File | None, snapshot: Snapshot) -> _File | None:
+    if not item or item.data is None or item.incomplete:
+        return item
+    data = item.data
+    encoding = snapshot.worktree_encodings.get(path)
+    if encoding:
+        # Support explicit Unicode encodings only. Unknown conversions leave
+        # the path uncomparable in mixed worktree/blob snapshots.
+        data = _decode_worktree(data, encoding)
+        if data is None:
+            return replace(item, data=None, incomplete=True)
+    if path in snapshot.normalized_crlf:
+        data = data.replace(b"\r\n", b"\n")
+    return replace(item, data=data)
+
+
 def _turn_file_diff(path: str, before: Snapshot, after: Snapshot) -> str | None:
+    if path.endswith("/") and before.git and after.git and not (before.partial or after.partial):
+        if path not in before.files:
+            return f"[untracked nested repository appeared] {path}\n"
+        if path not in after.files:
+            return f"[untracked nested repository no longer reported] {path}\n"
     if path not in before.files and path not in after.clean_before and (before.partial or before.git):
         return f"[baseline unavailable] {path}\n"
     if path not in after.files and (after.partial or after.git):
@@ -473,10 +525,10 @@ def _turn_file_diff(path: str, before: Snapshot, after: Snapshot) -> str | None:
     new = after.files.get(path)
     # Git stores the clean side as a blob. Match its representation only
     # when the observed worktree policy normalized this file.
-    if path in after.clean_before and path in after.normalized_crlf and new and new.data:
-        new = _File(new.mode, new.data.replace(b"\r\n", b"\n"), new.incomplete)
-    if path in after.clean_after and path in before.normalized_crlf and old and old.data:
-        old = _File(old.mode, old.data.replace(b"\r\n", b"\n"), old.incomplete)
+    if path in after.clean_before:
+        new = _compare_with_blob(path, new, after)
+    if path in after.clean_after:
+        old = _compare_with_blob(path, old, before)
     return _unified(path, old, new)
 
 
@@ -493,6 +545,9 @@ def _turn_diff_paths(before: Snapshot, after: Snapshot) -> set[str]:
 
 def turn_diff(before: Snapshot | None, after: Snapshot | None) -> LabeledText:
     flow = DataFlowContext.aggregate(snap.flow for snap in (before, after) if snap is not None)
+    for snap in (before, after):
+        if snap and snap.unavailable_reason:
+            return LabeledText(f"[turn baseline unavailable: {snap.unavailable_reason}]", flow)
     if before is None or after is None:
         return LabeledText("[turn baseline unavailable]", flow)
     if not after.comparable_to(before):

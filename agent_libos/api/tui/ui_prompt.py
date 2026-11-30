@@ -84,7 +84,7 @@ class Composer(TextArea):
         event.stop()
         self.prompt.dismiss_choices()
         text = event.text.replace("\r\n", "\n").replace("\r", "\n")
-        safe_text = "\t".join(terminal_text(part) for part in text.split("\t"))
+        safe_text = terminal_text(text)
         self.replace(safe_text, *self.selection, maintain_selection_offset=False)
 
 
@@ -162,6 +162,15 @@ class PromptBox(Vertical):
     def set_text(self, value: str) -> None:
         self.editor.load_text(value)
         self.editor.move_cursor(self.editor.document.end)
+
+    def prepare_restart(self) -> None:
+        draft = self.editor.text
+        if draft.split(maxsplit=1)[:1] != ["/restart"]:
+            self.editor.insert("/restart ", (0, 0))
+        elif draft.strip() == "/restart" and not draft[-1].isspace():
+            self.editor.insert(" ", self.editor.document.end)
+        self.editor.move_cursor(self.editor.document.end)
+        self.editor.focus()
 
     def recall(self, direction: int) -> bool:
         entries = self.sent.get(self.session)
@@ -259,7 +268,7 @@ class PromptBox(Vertical):
         if not token.startswith(self.trigger):
             return None
         query = token[1:]
-        if self.trigger == "/" and (any(c.isspace() for c in query) or line[col:].strip()):
+        if self.trigger == "/" and (query.startswith("/") or any(c.isspace() for c in query) or line[col:].strip()):
             return None
         if self.trigger == "@" and "#" in query:
             return None  # A line range belongs to the literal reference.

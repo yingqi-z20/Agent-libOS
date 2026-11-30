@@ -10,7 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agent_libos.config import DEFAULT_CONFIG
-from agent_libos.config.defaults import is_coding_image
+from agent_libos.llm.interactive import workspace_coding_process
 from agent_libos.tools.coding_feedback import coding_verification
 from agent_libos.tools.contracts import OPTIONAL_RESULT_OBJECT
 from agent_libos.llm.prompt import recover_initial_goal_context
@@ -905,7 +905,7 @@ def _build_cumulative_exit_review(runtime: Any, pid: str) -> dict[str, Any]:
     ]
     observed_tools = _successful_tool_calls_from_receipts(successful_tool_receipts)
     verification = []
-    if is_coding_image(process.image_id, runtime.config.runtime.coding_image_id):
+    if workspace_coding_process(process, runtime.config.runtime.coding_image_id):
         verification = coding_verification(runtime, pid)
     model_requirements = _completion_review_model_requirements(
         task_run_contract=task_run_contract,

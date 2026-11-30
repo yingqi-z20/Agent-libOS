@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING
 
 from agent_libos.llm.interactive import waiting_for_input
 from agent_libos.models.human import is_committed_output
-from agent_libos.models import AgentProcess, OperationRecord, ProcessMessageStatus
+from agent_libos.models import AgentProcess, HumanRequest, OperationRecord, ProcessMessageStatus
 from .history import History, Turn
 
 if TYPE_CHECKING:
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
 class TurnEvidence:
     def __init__(self, runtime: Runtime, history: History, *, human: str | None = None, channel: str = "tui") -> None:
         self._history = history
+        self._process = runtime.process
         self._messages = runtime.messages
         self._message_limit = min(runtime.config.tools.message_read_hard_limit,
                                   runtime.config.tools.message_filter_ids_hard_limit)
@@ -51,40 +53,86 @@ class TurnEvidence:
                 or wait.decision.get("state_generation", process.state_generation) != process.state_generation):
             return []
         requests = self._requests.list(pid=process.pid, human=self._human, status="delivered",
-                                       newest=True, limit=self._limit)
-        for request in requests:
-            if request.created_at < last_input_at:
-                break
-            if (is_committed_output(request) and request.payload.get("channel") == self._output_channel
-                    and request.updated_at <= wait.timestamp):
+                                       newest=True, limit=self._limit, created_through=wait.timestamp)
+        for request in self._requests_in_window(process.pid, requests, last_input_at, wait.timestamp):
+            if is_committed_output(request) and request.payload.get("channel") == self._output_channel:
                 return [("handoff_output", request.request_id), ("handoff_wait", wait.record_id),
                         ("wait_generation", str(process.state_generation)), ("sealed_at", wait.timestamp)]
         return []
 
-    def freeze(self, turn: Turn, pids: list[str]) -> list[tuple[str, str]]:
+    def boundary(self, turn: Turn, process: AgentProcess) -> list[tuple[str, str]]:
+        if process.status in self._process.TERMINAL_STATUSES:
+            # Later resource accounting can advance process.updated_at. The
+            # cleanup intent is created in the original terminal transaction.
+            return [("sealed_at", self._process.terminal_cleanup_state(process.pid)["created_at"])]
+        return self.handoff(turn, process)
+
+    def turn_end(self, turn: Turn) -> str | None:
+        sealed = dict(self._history.refs(turn.id)).get("sealed_at")
+        if sealed or not turn.pid:
+            return sealed
+        return dict(self.boundary(turn, self._process.get(turn.pid))).get("sealed_at")
+
+    def _delivered_in_window(self, pid: str, start: str, end: str) -> set[str]:
+        ids = set()
+        cursor = None
+        while True:
+            page = self._evidence.list_audit(actor=pid, action="human.output", limit=self._limit, before_record_id=cursor)
+            ids.update(row.decision["request_id"] for row in page
+                       if start <= row.timestamp <= end and row.decision.get("request_id"))
+            if len(page) < self._limit or page[0].timestamp <= start:
+                return ids
+            cursor = page[0].record_id
+
+    def _requests_in_window(
+        self, pid: str, requests: Iterable[HumanRequest | None], start: str, end: str,
+    ) -> Iterator[HumanRequest]:
+        delivered = None
+        for request in requests:
+            if not request or request.pid != pid or not start <= request.created_at <= end:
+                continue
+            if request.payload.get("type") == "output":
+                if not is_committed_output(request):
+                    continue
+                if request.updated_at > end:
+                    # A subsequent presentation can also advance updated_at.
+                    # Use the original, append-only delivery receipt in that case.
+                    if delivered is None:
+                        delivered = self._delivered_in_window(pid, start, end)
+                    if request.request_id not in delivered:
+                        continue
+            yield request
+
+    def sealed_requests(self, turn: Turn, pid: str, refs: dict[str, list[str]]) -> Iterator[HumanRequest]:
+        requests = (self._requests.get(key) for key in refs.get("human_request", []))
+        return self._requests_in_window(pid, requests, turn.created_at, min(refs["sealed_at"]))
+
+    def freeze(self, turn: Turn, pids: list[str], *, through: str) -> list[tuple[str, str]]:
         refs = []
         for pid in pids:
             cursor = None
             while True:
-                page = self._evidence.list_operations(pid=pid, limit=self._limit, cursor=cursor)
+                page = self._evidence.list_operations(pid=pid, limit=self._limit, cursor=cursor, started_through=through)
                 for op in page:
-                    if op.started_at < turn.created_at:
+                    if op.started_at < turn.created_at or (op.completed_at or op.updated_at) > through:
                         continue
                     if cursor is None and op.kind.value in {"llm_request", "tool_call"}:
                         refs.append(("operation", op.operation_id))
-                    if op.name in {"tool.run_shell_command", "tool.edit_text_file"}:
+                    if op.completed_at and op.name in {"tool.run_shell_command", "tool.edit_text_file"}:
                         refs.append(("coding_step", op.operation_id))
                 if len(page) < self._limit or page[-1].started_at < turn.created_at:
                     break
                 cursor = page[-1].operation_id
-            for req in self._requests.list(pid=pid, newest=True, limit=self._limit):
-                if req.created_at >= turn.created_at:
-                    refs.append(("human_request", req.request_id))
+            requests = self._requests.list(pid=pid, newest=True, limit=self._limit, created_through=through)
+            refs.extend(("human_request", req.request_id)
+                        for req in self._requests_in_window(pid, requests, turn.created_at, through))
         return refs
 
     def operations(self, turn: Turn, pid: str, refs: dict[str, list[str]]) -> list[OperationRecord]:
         if "sealed_at" in refs:
             ids = dict.fromkeys([*refs.get("operation", []), *refs.get("coding_step", [])])
-            return [op for key in ids if (op := self._evidence.get_operation(key)) and op.pid == pid]
+            end = min(refs["sealed_at"])
+            return [op for key in ids if (op := self._evidence.get_operation(key)) and op.pid == pid
+                    and turn.created_at <= op.started_at <= end and (op.completed_at or op.updated_at) <= end]
         return [op for op in self._evidence.list_operations(pid=pid, limit=self._limit)
                 if op.started_at >= turn.created_at]

@@ -43,7 +43,9 @@ def _inline(tokens: list[Token]) -> Text:
 def _code_block(code: str, language: str, background: str | None) -> Text:
     """Highlight a fence without changing its contents or physical line widths."""
     if language:
-        body = Syntax(code, language, theme="ansi_dark", word_wrap=True).highlight(code)
+        # Keep literal tabs through tokenization. The final widget expands
+        # them at layout time while copying retains the underlying code.
+        body = Syntax(code, language, theme="ansi_dark", word_wrap=True, tab_size=0).highlight(code)
     else:
         body = Text(code)
     if background and background != "transparent":
@@ -86,7 +88,7 @@ def assistant_markdown(source: str, *, code_background: str | None = None) -> Te
     for token in blocks:
         kind = token.type
         if kind in {"ordered_list_open", "bullet_list_open"}:
-            lists.append(int(token.attrGet("start") or 1) if kind == "ordered_list_open" else None)
+            lists.append(int(token.attrs.get("start", 1)) if kind == "ordered_list_open" else None)
         elif kind in {"ordered_list_close", "bullet_list_close"}:
             lists.pop()
         elif kind == "list_item_open":

@@ -4,7 +4,10 @@ import codecs
 import hashlib
 import json
 import os
+import time
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import islice
 from typing import Any, Iterable, Iterator
@@ -33,9 +36,12 @@ from agent_libos.models import (
 from agent_libos.ports import AuditPort, EventPort
 from agent_libos.substrate import (
     FilesystemCompareAndSwapProvider,
+    FilesystemFileMissing,
+    FilesystemPathRejected,
     FilesystemProvider,
     HierarchicalPathLock,
     LocalFilesystemProvider,
+    PathState,
     ProviderEffectNotStarted,
     ResolvedPath,
 )
@@ -54,6 +60,14 @@ _DIRECTORY_STATE_OBSERVATION_BYTES = 512
 _DIRECTORY_ENTRY_PREFLIGHT_BYTES = 512
 
 _FileLabelPathLocks = HierarchicalPathLock
+
+
+def _utf8_path(path: str) -> bool:
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -97,6 +111,8 @@ class DirectoryReadResult:
     entries: list[DirectoryEntry]
     count: int
     truncated: bool
+    has_more_entries: bool = False
+    scan_timed_out: bool = False
 
 
 @dataclass(frozen=True)
@@ -167,6 +183,18 @@ class FilesystemAdapter:
         self.human = human
         self.resources = resources
         self._file_label_io_lock = _FileLabelPathLocks()
+        self._authorized_write_review: ContextVar[Callable[[str, str, str], None] | None] = ContextVar(
+            "filesystem_authorized_write_review", default=None,
+        )
+
+    @contextmanager
+    def review_authorized_writes(self, review: Callable[[str, str, str], None]) -> Iterator[None]:
+        """Review an authorized tool write before reserving or dispatching its effect."""
+        token = self._authorized_write_review.set(review)
+        try:
+            yield
+        finally:
+            self._authorized_write_review.reset(token)
 
     @contextmanager
     def hold_file_label_io_paths(self, paths: Iterable[str]) -> Iterator[None]:
@@ -329,39 +357,9 @@ class FilesystemAdapter:
             protected = stack.enter_context(self._protected().start(
                 "primitive.filesystem.read_text", invocation, provider=self.provider
             ))
-            target_state = protected.call(
-                ProviderPhase("state", information_flow=True), self.provider.state, target
-            )
-            if not target_state.exists:
-                error = NotFound(f"file does not exist: {relative}")
-                self._complete_state_rejection(
-                    protected,
-                    pid=pid,
-                    target=resource,
-                    audit_action="primitive.filesystem.read_text.rejected",
-                    context=effect_context,
-                    error=error,
-                    resource_source="primitive.filesystem.read_text",
-                )
-                raise error
-            if target_state.kind != "file":
-                error = CapabilityDenied(f"path is not a file: {relative}")
-                self._complete_state_rejection(
-                    protected,
-                    pid=pid,
-                    target=resource,
-                    audit_action="primitive.filesystem.read_text.rejected",
-                    context=effect_context,
-                    error=error,
-                    resource_source="primitive.filesystem.read_text",
-                )
-                raise error
-            read_limit = self._read_limit_for_state(target_state.size_bytes, max_bytes)
-            raw = protected.call(
-                ProviderPhase("read", information_flow=True),
-                self._provider_read_bytes,
-                target,
-                max_bytes=read_limit,
+            target_state, raw = self._read_file_content(
+                protected, target, pid, effect_context, "primitive.filesystem.read_text",
+                max_bytes,
             )
             current_binding_state = self._data_flow().file_state_version(relative)
             if current_binding_state != read_binding_state:
@@ -461,32 +459,9 @@ class FilesystemAdapter:
             protected = stack.enter_context(self._protected().start(
                 "primitive.filesystem.read_bytes", invocation, provider=self.provider
             ))
-            target_state = protected.call(
-                ProviderPhase("state", information_flow=True), self.provider.state, target
-            )
-            rejection = None
-            if not target_state.exists:
-                rejection = NotFound(f"file does not exist: {relative}")
-            elif target_state.kind != "file":
-                rejection = CapabilityDenied(f"path is not a file: {relative}")
-            elif require_complete and target_state.size_bytes is not None and target_state.size_bytes > max_bytes:
-                rejection = FileReadLimitExceeded("file exceeds the Host read limit")
-            if rejection is not None:
-                self._complete_state_rejection(
-                    protected,
-                    pid=pid,
-                    target=resource,
-                    audit_action="primitive.filesystem.read_bytes.rejected",
-                    context=effect_context,
-                    error=rejection,
-                    resource_source="primitive.filesystem.read_bytes",
-                )
-                raise rejection
-            raw = protected.call(
-                ProviderPhase("read", information_flow=True),
-                self._provider_read_bytes,
-                target,
-                max_bytes=self._read_limit_for_state(target_state.size_bytes, max_bytes),
+            target_state, raw = self._read_file_content(
+                protected, target, pid, effect_context, "primitive.filesystem.read_bytes",
+                max_bytes, require_complete=require_complete,
             )
             current_binding_state = self._data_flow().file_state_version(relative)
             if current_binding_state != read_binding_state:
@@ -908,6 +883,10 @@ class FilesystemAdapter:
         path: str | os.PathLike[str],
         limit: int = _TOOL_DEFAULTS.directory_entry_limit,
         cwd: str | os.PathLike[str] | None = None,
+        *,
+        start_name: str | None = None,
+        include_start: bool = False,
+        deadline: float | None = None,
     ) -> DirectoryReadResult:
         limit = self._bounded_positive_int(
             limit,
@@ -916,6 +895,7 @@ class FilesystemAdapter:
         )
         target, relative = self._resolve(path, cwd=cwd)
         resource = self.directory_resource_for(relative)
+        options = self._directory_options(limit, start_name, include_start)
         decision, authority_context = self._require_read_operation(
             pid=pid,
             resource=resource,
@@ -924,9 +904,9 @@ class FilesystemAdapter:
             primitive="runtime.filesystem.read_directory",
             operation="read_directory",
             question=f"Allow this process to list directory {relative or '.'}?",
-            extra_context={"limit": limit},
+            extra_context=options,
         )
-        effect_context = {"path": relative, "resource": resource, "limit": limit}
+        effect_context = {"path": relative, "resource": resource, **options}
         estimated_metadata_bytes = self._directory_metadata_preflight_bytes(limit)
         with ExitStack() as stack:
             stack.enter_context(self._file_label_io_lock.hold(relative))
@@ -981,13 +961,18 @@ class FilesystemAdapter:
                     resource_source="primitive.filesystem.read_directory",
                 )
                 raise error
-            children = protected.call(
+            window = protected.call(
                 ProviderPhase("list", information_flow=True),
                 self._provider_list_directory,
                 target,
-                max_entries=limit + 1,
+                max_entries=limit + 1, start_name=start_name, include_start=include_start, deadline=deadline,
             )
-            child_paths = tuple(child.path for child in children)
+            children = window or []
+            # POSIX directory entries can have names outside the UTF-8 resource
+            # namespace. Omit them from path-based observations and mark the
+            # listing partial, while still charging all observed metadata.
+            visible = [child for child in children if _utf8_path(child.path)]
+            child_paths = tuple(child.path for child in visible)
             label_snapshot, label_state_version = (
                 self._data_flow().directory_label_snapshot(
                     relative,
@@ -1004,10 +989,12 @@ class FilesystemAdapter:
                     directory_base_context,
                     *(
                         label_snapshot.get(child.path, external_context)
-                        for child in children
+                        for child in visible
                     ),
                 ]
             )
+            if len(visible) != len(children):
+                directory_context = DataFlowContext.aggregate([directory_context, external_context])
             current_snapshot, current_label_state = (
                 self._data_flow().directory_label_snapshot(
                     relative,
@@ -1036,12 +1023,13 @@ class FilesystemAdapter:
                 raise CapabilityDenied(
                     "filesystem directory-child label bindings changed during listing"
                 )
-            selected = children[:limit]
+            selected = visible[:limit]
             entries = [DirectoryEntry(**entry.__dict__) for entry in selected]
-            truncated = len(children) > len(selected)
+            truncated = window is None or len(children) > len(selected)
             metadata_bytes = self._directory_metadata_bytes(children)
             result = DirectoryReadResult(
-                path=relative, entries=entries, count=len(entries), truncated=truncated
+                path=relative, entries=entries, count=len(entries), truncated=truncated,
+                has_more_entries=len(children) > limit, scan_timed_out=window is None,
             )
             result_payload = {"count": len(entries), "truncated": truncated}
             self._data_flow().observe_ingress(directory_context)
@@ -1951,6 +1939,46 @@ class FilesystemAdapter:
             intent_record,
         )
 
+    def _read_file_content(
+        self, protected: Any, target: ResolvedPath, pid: str, context: dict[str, Any],
+        primitive: str, max_bytes: int, *, require_complete: bool = False,
+    ) -> tuple[PathState, bytes]:
+        # A certified path rejection still observed metadata. Complete that
+        # observation and charge zero content bytes. Any other provider
+        # exception reaches the SDK unchanged and retains its unknown outcome.
+        state = protected.call(
+            ProviderPhase("state", information_flow=True), self._observe_file_state, target,
+        )
+        if isinstance(state, (FilesystemPathRejected, NotFound)):
+            error = state
+        elif not state.exists:
+            error = NotFound(f"file does not exist: {target.relative}")
+        elif state.kind != "file":
+            error = FilesystemPathRejected(f"path is not a file: {target.relative}")
+        elif require_complete and state.size_bytes is not None and state.size_bytes > max_bytes:
+            error = FileReadLimitExceeded("file exceeds the Host read limit")
+        else:
+            observed = protected.call(
+                ProviderPhase("read", information_flow=True), self._provider_read_bytes, target,
+                max_bytes=self._read_limit_for_state(state.size_bytes, max_bytes),
+            )
+            if isinstance(observed, bytes):
+                return state, observed
+            error = observed
+        self._complete_state_rejection(
+            protected, pid=pid, target=context["resource"], audit_action=f"{primitive}.rejected",
+            context=context, error=error, resource_source=primitive,
+        )
+        raise error
+
+    def _observe_file_state(self, target: ResolvedPath) -> PathState | FilesystemPathRejected | NotFound:
+        try:
+            return self.provider.state(target)
+        except FilesystemPathRejected as exc:
+            return exc
+        except FilesystemFileMissing:
+            return NotFound(f"file does not exist: {target.relative}")
+
     def _read_limit_for_state(self, size_bytes: int | None, max_bytes: int) -> int:
         # The state snapshot is advisory: a file may grow between state() and
         # read_bytes(). If it already proves truncation, do not read beyond the
@@ -1963,9 +1991,13 @@ class FilesystemAdapter:
     def _is_truncated_read(self, size_bytes: int | None, bytes_read: int, max_bytes: int) -> bool:
         return (size_bytes is not None and size_bytes > max_bytes) or bytes_read > max_bytes
 
-    def _provider_read_bytes(self, target: ResolvedPath, *, max_bytes: int) -> bytes:
+    def _provider_read_bytes(self, target: ResolvedPath, *, max_bytes: int) -> bytes | FilesystemPathRejected | NotFound:
         try:
             result = self.provider.read_bytes(target, max_bytes=max_bytes)
+        except FilesystemPathRejected as exc:
+            return exc
+        except FilesystemFileMissing:
+            return NotFound(f"file does not exist: {target.relative}")
         except TypeError as exc:
             raise ValidationError("filesystem provider must support max_bytes-limited reads") from exc
         if type(result) is not bytes:
@@ -1976,13 +2008,47 @@ class FilesystemAdapter:
             )
         return result
 
+    @property
+    def supports_directory_paging(self) -> bool:
+        return self._directory_page_reader() is not None
+
+    def _directory_page_reader(self) -> Callable[..., Any] | None:
+        page = getattr(self.provider, "list_directory_page", None)
+        if not callable(page):
+            return None
+        # A local subclass can narrow or transform its listing. Only use
+        # the inherited page implementation when its listing is inherited too.
+        if (getattr(page, "__func__", None) is LocalFilesystemProvider.list_directory_page
+                and getattr(self.provider.list_directory, "__func__", None) is not LocalFilesystemProvider.list_directory):
+            return None
+        return page
+
+    @staticmethod
+    def _directory_options(limit: int, start: str | None, inclusive: bool) -> dict[str, Any]:
+        if start is None:
+            return {"limit": limit}
+        if not isinstance(start, str) or "/" in start or "\0" in start or not _utf8_path(start):
+            raise ValidationError("directory cursor must name one UTF-8 entry")
+        return {"limit": limit, "start_name": start, "include_start": inclusive}
+
     def _provider_list_directory(
         self,
         target: ResolvedPath,
         *,
         max_entries: int,
-    ) -> list[Any]:
-        entries = self.provider.list_directory(target, limit=max_entries)
+        start_name: str | None = None,
+        include_start: bool = False,
+        deadline: float | None = None,
+    ) -> list[Any] | None:
+        page = self._directory_page_reader() if start_name is not None else None
+        if page is not None:
+            latest = time.monotonic() + self.config.tools.coding_search_timeout_s
+            entries = page(target, limit=max_entries, start=start_name, inclusive=include_start,
+                           deadline=min(latest, deadline) if deadline is not None else latest)
+            if entries is None:
+                return None
+        else:
+            entries = self.provider.list_directory(target, limit=max_entries)
         iterator: Iterator[Any] | None = None
         try:
             iterator = iter(entries)
@@ -2296,6 +2362,9 @@ class FilesystemAdapter:
         )
         decision = self.capabilities.authorize(pid, resource, CapabilityRight.WRITE, operation_context)
         if decision.allowed:
+            review = self._authorized_write_review.get()
+            if review is not None:
+                review(pid, relative, operation)
             return decision, operation_context
         if decision.policy == CapabilityManager.ALWAYS_DENY:
             raise CapabilityDenied(f"{pid} denied write on {resource}")

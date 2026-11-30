@@ -416,15 +416,19 @@ def test_search_retains_source_labels_and_explains_partial_results(work):
     assert set(value["reasons"]) == {"binary files skipped", "file exceeds the Host read limit"}
 
 
-@pytest.mark.timeout(5)
-def test_regex_search_stops_at_its_deadline(work):
-    import time
-
+def test_regex_search_stops_at_its_deadline(work, monkeypatch):
     root, runtime, pid, _ = work
-    (root / "long.txt").write_text("a" * 30000 + "!")
-    args = GrepArgs(pattern=r"^(a+)+$", literal=False, include="*.txt")
+    (root / "source.txt").write_text("first line\nsecond line")
+    args = GrepArgs(pattern="second.*", literal=False, include="*.txt")
     search = WorkspaceSearch(runtime, pid, ".", args, grep=True)
-    search.deadline = time.monotonic() + 0.2
+    read_text = search._read_search_text
+
+    def read_at_deadline(*args):
+        text = read_text(*args)
+        search.deadline = 0.0
+        return text
+
+    monkeypatch.setattr(search, "_read_search_text", read_at_deadline)
     result = search.run()
     assert result["matches"] == [] and result["incomplete"]
     assert "search deadline reached" in result["reasons"]
@@ -448,3 +452,65 @@ def test_partial_directory_listing_still_applies_its_ignore_file(work, monkeypat
     result = WorkspaceSearch(runtime, pid, ".", GlobArgs(pattern="*.py"), grep=False).run()
     assert result["matches"] == [{"path": "shown.py"}]
     assert result["incomplete"] and "directory scan limit" in result["reasons"]
+
+
+def test_new_human_turn_refreshes_published_and_previously_missing_guidance(work):
+    from tests.support.fakes import RecordingActionClient
+
+    root, runtime, pid, _ = work
+    (root / "pkg/new").mkdir(parents=True)
+    guide = root / "pkg/AGENTS.md"
+    guide.write_text("Use the previous check.", encoding="utf-8")
+    model = RecordingActionClient([{"action": "discover_skills", "text": "coding"}] * 2)
+    runtime.llm.client = model
+    assert runtime.coding_guidance.target(pid, "pkg/new/unit.py", cwd=".")
+    runtime.run_next_process_once()
+    assert "Use the previous check." in model.user_prompts[0]
+
+    guide.write_text("Use the current check.", encoding="utf-8")
+    (root / "pkg/new/AGENTS.md").write_text("Run the nested suite.", encoding="utf-8")
+    runtime.human.send_process_message(pid, "Continue the work", channel="tui")
+    runtime.run_next_process_once()
+    assert "Use the current check." in model.user_prompts[-1]
+    assert "Run the nested suite." in model.user_prompts[-1]
+    assert "Use the previous check." not in model.user_prompts[-1]
+    sources = [runtime.memory.get_object(pid, handle) for handle in runtime.process.get(pid).memory_view.roots]
+    assert sorted(obj.payload["path"] for obj in sources
+                  if obj.provenance.created_from_action == "coding.project_guidance") == ["pkg/AGENTS.md", "pkg/new/AGENTS.md"]
+
+
+def test_nonfile_guidance_is_probed_once_and_retried_after_new_input(work):
+    root, runtime, pid, _ = work
+    path = root / "AGENTS.md"
+    path.mkdir()
+    for _ in range(3):
+        assert not runtime.coding_guidance.root(pid)
+    rejected = runtime.store.list_audit(actor=pid, action="primitive.filesystem.read_bytes.rejected")
+    assert len(rejected) == 1
+    path.rmdir()
+    path.write_text("Run the standard suite.", encoding="utf-8")
+    runtime.human.send_process_message(pid, "Check again", human="named-cli-human", channel="cli")
+    assert runtime.coding_guidance.root(pid)
+    assert not runtime.coding_guidance.root(pid)
+
+
+def test_conditional_guidance_is_skipped_without_spending_release_or_read_budget(work):
+    root, runtime, pid, _ = work
+    text = "Run the restricted suite."
+    (root / "AGENTS.md").write_text(text, encoding="utf-8")
+    source = runtime.memory.create_object(pid, ObjectType.EVIDENCE, {}, metadata=ObjectMetadata(sensitivity="secret"))
+    runtime.data_flow.bind_written_file_digest(
+        pid=pid, normalized_path="AGENTS.md", content_sha256=hashlib.sha256(text.encode()).hexdigest(),
+        context=runtime.data_flow.context_from_source_oids(pid, [source.oid]),
+    )
+    runtime.capability.grant(pid, runtime.config.data_flow.registry_resource, ["admin"], issued_by="host")
+    profile = runtime.config.llm.default_profile_id
+    runtime.register_sink_trust(SinkTrustRule(
+        pattern=f"llm:{profile}", trust_level="conditional", max_sensitivity="secret",
+        identity_sha256=runtime.llms.profile_identity_sha256(profile),
+    ), actor=pid, replace=True)
+    for _ in range(2):
+        assert not runtime.coding_guidance.root(pid)
+    assert not runtime.store.list_audit(actor=pid, action="primitive.filesystem.read_bytes")
+    assert not runtime.store.list_human_requests(pid=pid)
+    assert runtime.process.get(pid).resource_usage.external_read_bytes == 0

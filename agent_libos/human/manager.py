@@ -306,6 +306,10 @@ def _redact_human_value(value: Any) -> Any:
     return value
 
 
+class _TerminalRequestOwner(ValidationError):
+    """The process ended before a new Human request could be persisted."""
+
+
 class HostSemanticMachineSettlementPort:
     """Narrow composition-only port for semantic machine terminalization.
 
@@ -705,7 +709,7 @@ class HumanObjectManager:
         with self.requests.transaction():
             process = self.processes.get_process(pid)
             if process is not None and process.status in self.TERMINAL_PROCESS_STATUSES:
-                raise ValidationError(
+                raise _TerminalRequestOwner(
                     f"terminal process cannot create human requests: {pid} status={process.status.value}"
                 )
             self.requests.insert(human_request)
@@ -1858,6 +1862,9 @@ class HumanObjectManager:
                     raw = settled_raw
                     view_sha256 = settled_sha256
                 else:
+                    owner = self.processes.get_process(fresh.pid)
+                    if owner is not None and owner.status in self.TERMINAL_PROCESS_STATUSES:
+                        return self._withheld_public_request_view(fresh, presentation=selected_presentation)
                     # Creating or replacing a presentation release persists a
                     # hidden link on the parent through HumanRequest CAS.  The
                     # link and the later visibility receipt are excluded from
@@ -1888,7 +1895,7 @@ class HumanObjectManager:
                 view_sha256=view_sha256,
                 release_required=release_required,
             )
-        except (HumanApprovalRequired, CapabilityDenied):
+        except (HumanApprovalRequired, CapabilityDenied, _TerminalRequestOwner):
             return self._withheld_public_request_view(self.get(fresh.request_id), presentation=selected_presentation)
 
     def present_delivered_output(

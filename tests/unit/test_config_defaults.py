@@ -1595,7 +1595,8 @@ class TestConfigDefaults:
         runtime = Runtime(SQLiteStore(':memory:'), llm_client=ScriptedActionClient(), config=config)
         try:
             pid = runtime.process.spawn(image=config.runtime.default_image_id, goal='two-step process')
-            results = asyncio.run(runtime.arun_until_idle())
+            # Check quantum admission independently of the wall-clock drain policy.
+            results = asyncio.run(runtime.arun_until_idle(cancel_inflight_on_budget_exhaustion=False))
             assert len(results) == 1
             assert results[0]['action']['action'] == 'discover_skills'
             assert runtime.process.get(pid).status == ProcessStatus.RUNNABLE
@@ -1603,11 +1604,11 @@ class TestConfigDefaults:
             runtime.close()
 
     def test_runtime_respects_explicit_quanta_budget(self) -> None:
-        config = AgentLibOSConfig(runtime=RuntimeDefaults(run_until_idle_max_quanta=1))
+        config = AgentLibOSConfig(runtime=RuntimeDefaults(run_until_idle_max_quanta=2))
         runtime = Runtime(SQLiteStore(':memory:'), llm_client=ScriptedActionClient(), config=config)
         try:
             pid = runtime.process.spawn(image=config.runtime.default_image_id, goal='two-step process')
-            results = asyncio.run(runtime.arun_until_idle(max_quanta=1))
+            results = asyncio.run(runtime.arun_until_idle(max_quanta=1, cancel_inflight_on_budget_exhaustion=False))
             assert len(results) == 1
             assert results[0]['action']['action'] == 'discover_skills'
             assert runtime.process.get(pid).status == ProcessStatus.RUNNABLE

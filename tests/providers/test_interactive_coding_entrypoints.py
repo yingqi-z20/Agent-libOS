@@ -242,7 +242,52 @@ def test_cli_preserves_finite_read_budget_for_the_selected_process(tmp_path):
             assert rt.filesystem.read_bytes(pid, "ordinary.txt", max_bytes=64).content == b"ordinary contents"
 
 
-def test_cli_restart_rolls_back_unpublished_successor_if_old_tree_cannot_stop(tmp_path, monkeypatch):
+@pytest.mark.parametrize("field", ["max_subprocess_wall_seconds", "max_subprocess_cpu_seconds", "max_subprocess_memory_bytes"])
+def test_cli_preserves_finite_subprocess_budget_for_the_selected_process(tmp_path, field, monkeypatch):
+    from agent_libos.api.cli_coding_turns import CliCodingTurns
+
+    with closing(Runtime.open("local", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="review a file",
+                               resource_budget={field: 1},
+                               capabilities=[{"resource": "human:owner", "rights": ["write"]}])
+        usage = rt.process.get(pid).resource_usage
+        with closing(CliCodingTurns(rt, ":memory:", "owner", "human")) as journal:
+            monkeypatch.setattr(journal, "_snapshot", lambda *args, **kwargs: pytest.fail("snapshot must be skipped"))
+            turn = journal.observe(pid)
+            assert ("snapshot_skipped", "finite_subprocess_budget") in journal.history.refs(turn.id)
+            assert "finite subprocess budget" in journal.review(pid, "")
+        assert rt.process.get(pid).status == ProcessStatus.RUNNABLE
+        assert rt.process.get(pid).resource_usage == usage
+
+
+def test_cli_workspace_snapshot_is_a_host_root_with_separate_usage_projection(tmp_path):
+    from agent_libos.api.cli_coding_turns import CliCodingTurns
+    from agent_libos.llm.event_projection import project_prompt_events
+
+    (tmp_path / "note.txt").write_text("project note")
+    with closing(Runtime.open("local", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="review notes", capabilities=[
+            {"resource": rt.filesystem.workspace_resource(), "rights": ["read"]},
+            {"resource": rt.git.repository_resource, "rights": ["read", "diff"]},
+        ])
+        with closing(CliCodingTurns(rt, ":memory:", "owner", "human")) as journal:
+            with rt.operations.scope(kind="runtime", actor="test", pid=pid, name="test.outer"):
+                turn = journal.observe(pid)
+            assert journal.before[turn.id] is not None
+        operations = rt.uow.evidence.list_operations(pid=pid)
+        observation, = [op for op in operations if op.name == "cli.workspace_snapshot"]
+        assert observation.actor == "cli.host" and observation.parent_operation_id is None
+        reads = [op for op in operations if op.name == "primitive.filesystem.read_bytes"]
+        assert reads and all(op.pid == pid and op.root_operation_id == observation.operation_id for op in reads)
+        rt.resources.charge(pid, {"external_read_bytes": 1}, source="cli.host", context={"initiated_by": "cli.host"})
+        projection = project_prompt_events(rt.events.list(target=pid))
+        assert projection.resource_usage_delta == {"external_read_bytes": 1}
+        assert projection.host_resource_usage_delta["external_read_bytes"] >= len(b"project note")
+        assert projection.model_records[-1]["payload"]["host_resource_usage_delta"] == projection.host_resource_usage_delta
+        assert rt.process.get(pid).resource_usage.external_read_bytes == projection.host_resource_usage_delta["external_read_bytes"] + 1
+
+
+def test_cli_restart_keeps_successor_paused_if_old_tree_cannot_stop(tmp_path, monkeypatch):
     from agent_libos.api.interactive_coding import restart_coding
     from agent_libos.models.exceptions import ProcessError, ProcessMessageWaitRequired
 
@@ -256,7 +301,7 @@ def test_cli_restart_rolls_back_unpublished_successor_if_old_tree_cannot_stop(tm
         def stop(target, reason):
             if target == child:
                 successor, = [p for p in rt.process.list() if p.pid not in {pid, child}]
-                assert successor.status == ProcessStatus.CREATED
+                assert successor.status == ProcessStatus.PAUSED
                 assert successor.pid not in rt.scheduler.runnable_pids()
                 raise ProcessError("process is busy")
             cancel(target, reason)
@@ -264,8 +309,12 @@ def test_cli_restart_rolls_back_unpublished_successor_if_old_tree_cannot_stop(tm
         monkeypatch.setattr(rt.process, "cancel", stop)
         with pytest.raises(ProcessError, match="busy"):
             restart_coding(rt, pid, "next", "owner", "human")
-        assert {p.pid for p in rt.process.list()} == {pid, child}
         assert waiting_for_input(rt.process.get(pid), "owner", "human")
+        staged, = [p for p in rt.process.list() if p.pid not in {pid, child}]
+        assert staged.status == ProcessStatus.PAUSED
+        monkeypatch.setattr(rt.process, "cancel", cancel)
+        assert restart_coding(rt, pid, "next", "owner", "human") == staged.pid
+        assert restart_coding(rt, pid, "next", "owner", "human") == staged.pid
 
 
 def test_cli_restart_preparation_failure_preserves_old_tree(tmp_path):
@@ -341,7 +390,8 @@ def test_interactive_cli_can_retry_restart_after_root_cleanup_failure(tmp_path, 
             async def retry_when_prompted():
                 assert rt.process.get(pid).status == ProcessStatus.KILLED
                 assert rt.process.terminal_cleanup_state(pid)["state"] == "failed"
-                assert [p.pid for p in rt.process.list()] == [pid]
+                staged, = [p for p in rt.process.list() if p.pid != pid]
+                assert staged.status == ProcessStatus.PAUSED and staged.pid not in rt.scheduler.runnable_pids()
                 message = capsys.readouterr().err
                 assert "Retry /restart <new task>" in message
                 assert "private finalizer detail" not in message
@@ -471,6 +521,73 @@ def test_cli_stop_and_restart_freeze_edit_and_command_receipts(tmp_path, monkeyp
         assert "succeeded\n--- a/target.txt" in review
         assert 'argv  ["git",' in review and '"status", "--short"]' in review
         assert "exit  0" in review and "stdout\nok" in review
+
+
+def test_cli_collects_delegated_receipts_with_independent_display_operations(tmp_path):
+    from agent_libos.api.cli_coding_turns import CliCodingTurns
+    from tests.support.checkpoints import ClassifiedShellProvider
+
+    substrate = LocalResourceProviderSubstrate(tmp_path)
+    substrate.shell = ClassifiedShellProvider()
+    with (
+        closing(Runtime.open(":memory:", substrate=substrate)) as rt,
+        closing(CliCodingTurns(rt, ":memory:", "owner", "human")) as journal,
+    ):
+        root = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="check delegated work")
+        rt.capability.grant(root, "process:spawn", ["write"], issued_by="host")
+        child = rt.process.fork(root, goal="verify")
+        other = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="independent")
+        turn = journal.observe(root)
+        catalog = get_builtin_skill_catalog()
+        skill = catalog.get(catalog.skill_for_tool("run_shell_command"))
+        for actor in (child, other):
+            rt.capability.grant(actor, "human:owner", ["write"], issued_by="host")
+            rt.shell.grant_policy(actor, rt.config.shell.allowlist_auto_else_ask_level, issued_by="host")
+            assert rt.tools.call(actor, "activate_skill", {
+                "skill_id": skill.name, "expected_package_sha256": skill.package_sha256,
+            }).ok
+            with rt.operations.scope(kind="runtime", name="test.model_action", actor=actor, pid=actor):
+                assert rt.tools.call(actor, "run_shell_command", {"argv": ["git", "status", "--short"]}).ok
+
+        ref, = journal.summaries()[0]["coding_steps"]
+        assert rt.uow.evidence.get_operation(ref).pid == child
+        assert journal.feedback.read(turn.session_id, ref)[0] == "succeeded"
+        displays = rt.uow.evidence.list_operations(pid=child, name="primitive.human.write")
+        assert displays and all(op.parent_operation_id is None for op in displays)
+        rt.process.cancel(root, "finish the turn")
+        journal.observe(root)
+        assert journal.summaries()[0]["coding_steps"] == [ref]
+
+
+def test_cli_late_child_receipt_stays_out_of_handed_off_turn(tmp_path):
+    from agent_libos.api.cli_coding_turns import CliCodingTurns
+    from agent_libos.models.exceptions import ProcessMessageWaitRequired
+    from tests.support.checkpoints import ClassifiedShellProvider
+
+    substrate = LocalResourceProviderSubstrate(tmp_path)
+    substrate.shell = ClassifiedShellProvider()
+    substrate.human.output_sink = lambda _: None
+    with closing(Runtime.open(":memory:", substrate=substrate)) as rt, closing(CliCodingTurns(rt, ":memory:", "owner", "human")) as journal:
+        root = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="review delegated checks")
+        rt.capability.grant(root, "process:spawn", ["write"], issued_by="host")
+        rt.capability.grant(root, "human:owner", ["write"], issued_by="host")
+        child = rt.process.fork(root, goal="check")
+        rt.shell.grant_policy(child, rt.config.shell.allowlist_auto_else_ask_level, issued_by="host")
+        skill = get_builtin_skill_catalog().get(get_builtin_skill_catalog().skill_for_tool("run_shell_command"))
+        assert rt.tools.call(child, "activate_skill", {"skill_id": skill.name, "expected_package_sha256": skill.package_sha256}).ok
+        turn = journal.observe(root)
+        assert rt.tools.call(child, "run_shell_command", {"argv": ["git", "status"]}).ok
+        valid, = journal.summaries()[0]["coding_steps"]
+        rt.human.output(root, "Finished. What next?")
+        with pytest.raises(ProcessMessageWaitRequired):
+            rt.messages.receive(root, block=True, sender="human:owner", channel="human")
+        assert rt.tools.call(child, "run_shell_command", {"argv": ["git", "status", "--short"]}).ok
+        late = rt.uow.evidence.list_operations(pid=child, name="tool.run_shell_command", limit=1)[0]
+        assert late.operation_id != valid
+        assert journal.feedback.read(turn.session_id, late.operation_id) is None
+        assert journal.observe(root).status == "awaiting_input"
+        assert journal.summaries()[0]["coding_steps"] == [valid]
+        assert "--short" not in journal.review(root, "1")
 
 
 def test_cli_reviews_original_per_turn_patch_after_reattaching(tmp_path, monkeypatch):
@@ -629,3 +746,82 @@ def test_one_shot_coding_reaches_review_and_exit_without_interactive_prompt(tmp_
             system, snapshot = json.loads(prompt)
             assert system["role"] == "system" and CODING_COMPLETION_CONTRACT in system["content"]
             assert snapshot["role"] == "user" and snapshot["content"].endswith(ONE_SHOT_MODE)
+
+
+def test_cli_final_publication_failure_keeps_previous_handoff(tmp_path, monkeypatch):
+    from agent_libos.api.interactive_coding import restart_coding
+    from agent_libos.models.exceptions import ProcessError, ProcessMessageWaitRequired
+
+    with closing(Runtime.open(":memory:", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="parked root")
+        with pytest.raises(ProcessMessageWaitRequired):
+            rt.messages.receive(pid, block=True, sender="human:owner", channel="human")
+
+        def unavailable(*args, **kwargs):
+            raise ProcessError("publication temporarily unavailable")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(rt.process, "_commit_launch_publication", unavailable)
+            with pytest.raises(ProcessError, match="publication temporarily unavailable"):
+                restart_coding(rt, pid, "replacement", "owner", "human")
+        assert waiting_for_input(rt.process.get(pid), "owner", "human")
+        assert [p.pid for p in rt.process.list()] == [pid]
+        successor = restart_coding(rt, pid, "replacement", "owner", "human")
+        assert rt.process.get(successor).status == ProcessStatus.RUNNABLE
+
+
+def test_cli_stop_reports_and_retries_descendant_cleanup(tmp_path, monkeypatch, capsys):
+    with closing(Runtime.open(":memory:", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="active root")
+        child = rt.process.spawn_child(pid, "child")
+        finalize = rt.process._finalize_terminal_process
+
+        def unavailable(process, **kwargs):
+            if process.pid == child:
+                raise RuntimeError("private finalizer detail")
+            return finalize(process, **kwargs)
+
+        state = {"pid": pid}
+        with monkeypatch.context() as fault:
+            fault.setattr(rt.process, "_finalize_terminal_process", unavailable)
+            assert cli._coding_cli_command(rt, {"command": "stop"}, state, "owner", "human")
+        assert rt.process.get(pid).status == rt.process.get(child).status == ProcessStatus.KILLED
+        assert rt.process.terminal_cleanup_state(child)["state"] == "failed"
+        notice = capsys.readouterr().err
+        assert "Retry /stop" in notice and "private finalizer" not in notice
+        assert cli._coding_cli_command(rt, {"command": "stop"}, state, "owner", "human")
+        assert rt.process.terminal_cleanup_state(child)["state"] == "completed"
+        assert cli._coding_cli_command(rt, {"command": "stop"}, state, "owner", "human")
+        assert "No active coding turn" in capsys.readouterr().err
+
+
+def test_concurrent_retries_after_reopen_restore_one_cli_successor(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from agent_libos.api.interactive_coding import restart_coding
+    from agent_libos.models.exceptions import ProcessMessageWaitRequired
+
+    project = tmp_path / "workspace"
+    project.mkdir()
+    db = tmp_path / "runtime.sqlite"
+    with closing(Runtime.open(db, substrate=LocalResourceProviderSubstrate(project))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="first request")
+        with pytest.raises(ProcessMessageWaitRequired):
+            rt.messages.receive(pid, block=True, sender="human:owner", channel="human")
+
+        def unavailable(*args, **kwargs):
+            raise OSError("interrupted before resume")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(rt.process, "resume", unavailable)
+            with pytest.raises(OSError, match="before resume"):
+                restart_coding(rt, pid, "next task", "owner", "human")
+        staged, = [p for p in rt.process.list() if p.pid != pid]
+        assert staged.status == ProcessStatus.PAUSED
+    with closing(Runtime.open(db, substrate=LocalResourceProviderSubstrate(project))) as rt:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            futures = [workers.submit(restart_coding, rt, pid, "next task", "owner", "human") for _ in range(2)]
+            assert [future.result(timeout=5) for future in futures] == [staged.pid, staged.pid]
+        assert {p.pid for p in rt.process.list()} == {pid, staged.pid}
+        assert rt.process.get(staged.pid).status == ProcessStatus.RUNNABLE
+        rt.process.exit(staged.pid)
+        assert restart_coding(rt, pid, "next task", "owner", "human") == staged.pid

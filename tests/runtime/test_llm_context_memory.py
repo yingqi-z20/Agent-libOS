@@ -48,6 +48,7 @@ from tests.support.deno import COUNT_CHARS_SOURCE
 from tests.support.fakes import RecordingActionClient
 from tests.support.runtime import close_runtime
 from tests.support.skills import write_skill_package
+from agent_libos.substrate import LocalResourceProviderSubstrate
 from agent_libos.tools.base import ToolContext
 from agent_libos.tools.builtin import context as context_tool_module
 from agent_libos.tools.builtin.context import (
@@ -2325,6 +2326,36 @@ class TestLLMContextMemory:
             repairs = [record for record in runtime.audit.trace() if record.action == 'llm.action_repair_requested']
             assert len(repairs) == 1
             assert 'missing_tool' in repairs[0].decision['error']
+        finally:
+            runtime.close()
+
+    def test_batch_observing_new_project_guidance_waits_for_a_fresh_model_call(self, tmp_path: Path) -> None:
+        config = replace(DEFAULT_CONFIG, llm=replace(DEFAULT_CONFIG.llm, parallel_tool_calls=True))
+        runtime = Runtime.open(':memory:', config=config, substrate=LocalResourceProviderSubstrate(tmp_path))
+        try:
+            (tmp_path / 'pkg').mkdir()
+            (tmp_path / 'pkg/AGENTS.md').write_text('Use the scoped build target.', encoding='utf-8')
+            (tmp_path / 'pkg/input.txt').write_text('input', encoding='utf-8')
+            write = {'action': 'write_text_file', 'path': 'pkg/output.txt', 'content': 'output',
+                     'expected_content_sha256': 'missing'}
+            client = MultiToolActionClient([
+                [{'action': 'read_file_lines', 'path': 'pkg/input.txt'}, write],
+                [write],
+            ])
+            runtime.llm.client = client
+            pid = runtime.process.spawn(image=config.runtime.coding_image_id, goal='Read then write')
+            runtime.filesystem.grant_workspace(pid, ['read', 'write'], issued_by='host')
+            for skill in ('agent-libos-coding-workspace', 'agent-libos-workspace-editing'):
+                runtime.skills.activate_skill(pid, skill, actor=pid)
+
+            result = runtime.run_process_once(pid)
+            assert result['stop_reason'] == 'project_guidance_changed'
+            assert result['executed_count'] == 1
+            assert not (tmp_path / 'pkg/output.txt').exists()
+            assert 'Use the scoped build target.' not in client.user_prompts[0]
+            assert runtime.run_process_once(pid)['ok']
+            assert 'Use the scoped build target.' in client.user_prompts[1]
+            assert (tmp_path / 'pkg/output.txt').read_text() == 'output'
         finally:
             runtime.close()
 

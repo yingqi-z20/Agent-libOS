@@ -1184,6 +1184,8 @@ class LLMContextMemory:
             event_entry["omitted_evidence_event_counts"] = projection.omitted_counts
         if projection.resource_usage_delta:
             event_entry["resource_usage_delta"] = projection.resource_usage_delta
+        if projection.host_resource_usage_delta:
+            event_entry["host_resource_usage_delta"] = projection.host_resource_usage_delta
         entries.append(event_entry)
         captured["event_ids"] = sorted(captured_events | {event.event_id for event in new_events})
         return True

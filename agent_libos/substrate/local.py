@@ -8,6 +8,7 @@ import contextlib
 import ctypes
 import errno
 import hashlib
+import heapq
 import http.client
 import inspect
 import ipaddress
@@ -69,6 +70,8 @@ from agent_libos.substrate.base import (
     DirectoryEntrySnapshot,
     ExecutableSnapshot,
     FilesystemContentConflict,
+    FilesystemFileMissing,
+    FilesystemPathRejected,
     HierarchicalPathLock,
     PathState,
     ProviderEffectNotStarted,
@@ -670,6 +673,33 @@ def _optional_darwin_volume_identity_policy(
         return None
 
 
+@dataclass(frozen=True)
+class _DirectoryWindow:
+    start: str
+    inclusive: bool
+    deadline: float
+
+
+class _DirectoryScanDeadline(Exception):
+    pass
+
+
+def _directory_names(iterator: Iterator[Any], limit: int, window: _DirectoryWindow | None) -> list[str]:
+    if window is None:
+        return sorted(entry.name for entry in islice(iterator, limit))
+
+    def eligible() -> Iterator[str]:
+        for entry in iterator:
+            if time.monotonic() >= window.deadline:
+                raise _DirectoryScanDeadline
+            if entry.name > window.start or (window.inclusive and entry.name == window.start):
+                yield entry.name
+
+    # scandir order is filesystem dependent. Select the ordered window across
+    # the directory before stat'ing children, using memory bounded by limit.
+    return heapq.nsmallest(limit, eligible())
+
+
 class LocalFilesystemProvider:
     """Local-workspace implementation of the filesystem substrate."""
 
@@ -856,7 +886,7 @@ class LocalFilesystemProvider:
                         guard.handle
                     )
                     if attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
-                        raise CapabilityDenied(
+                        raise FilesystemPathRejected(
                             "Windows filesystem path contains a reparse point"
                         )
                     if (
@@ -1111,15 +1141,17 @@ class LocalFilesystemProvider:
                 target = self._target(path)
                 self._before_path_sink("read_bytes", target)
                 target = self._target(path)
-                with self._open_existing_file(
-                    target,
-                    os.O_RDONLY,
-                    windows_identity=(
-                        self._windows_resolved_identity(path)
-                        if os.name == "nt"
-                        else None
-                    ),
-                ) as handle:
+                try:
+                    opened = self._open_existing_file(
+                        target, os.O_RDONLY,
+                        windows_identity=self._windows_resolved_identity(path) if os.name == "nt" else None,
+                    )
+                except FileNotFoundError as exc:
+                    missing = FilesystemFileMissing(*exc.args)
+                    if exc.filename is not None:
+                        missing.filename = exc.filename
+                    raise missing from exc
+                with opened as handle:
                     if max_bytes is None:
                         return handle.read()
                     return handle.read(max(0, max_bytes))
@@ -1245,6 +1277,19 @@ class LocalFilesystemProvider:
                 self._before_path_sink_checked("list_directory", target)
                 return self._list_directory_under_root(path, target, limit=limit)
 
+    def list_directory_page(
+        self, path: ResolvedPath, *, limit: int, start: str, inclusive: bool, deadline: float
+    ) -> list[DirectoryEntrySnapshot] | None:
+        """Select an ordered name window. None means its ordering could not finish before the deadline."""
+        window = _DirectoryWindow(start, inclusive, deadline)
+        with self._path_lock.hold(path.relative), self._hold_windows_root_identity():
+            target = self._target(path)
+            self._before_path_sink_checked("list_directory", target)
+            try:
+                return self._list_directory_under_root(path, target, limit=limit, window=window)
+            except _DirectoryScanDeadline:
+                return None
+
     def delete_file(self, path: ResolvedPath) -> None:
         with self._path_lock.hold(path.relative):
             with self._hold_windows_root_identity():
@@ -1341,14 +1386,12 @@ class LocalFilesystemProvider:
             )
             self._windows_relative_to_root_exact(target)
         else:
-            resolved = target.resolve()
-            if self.root in resolved.parents or resolved == self.root:
-                self._reject_reparse_components(target)
-                return target
-            raise CapabilityDenied(
-                f"path escapes filesystem adapter root: {path.relative}"
-            )
+            self._relative_parts(target)
         self._reject_reparse_components(target)
+        if os.name != "nt":
+            resolved = target.resolve()
+            if self.root not in resolved.parents and resolved != self.root:
+                raise FilesystemPathRejected(f"path escapes filesystem adapter root: {path.relative}")
         return target
 
     def _before_path_sink(self, operation: str, target: Path) -> None:
@@ -1401,7 +1444,7 @@ class LocalFilesystemProvider:
                                 guard.handle
                             )
                             if attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
-                                raise CapabilityDenied(
+                                raise FilesystemPathRejected(
                                     "Windows filesystem path contains a reparse point"
                                 )
                             opened = self._windows_final_path_from_handle(guard.handle)
@@ -1427,10 +1470,10 @@ class LocalFilesystemProvider:
         current = self.root
         for part in relative_parts:
             current = current / part
-            if not current.exists() and not current.is_symlink():
-                break
             if self._is_reparse_path(current):
-                raise CapabilityDenied(f"filesystem path contains a symlink or junction: {current}")
+                raise FilesystemPathRejected(f"filesystem path contains a symlink or junction: {current}")
+            if not current.exists():
+                break
 
     def _is_reparse_path(self, path: Path) -> bool:
         if path.is_symlink():
@@ -1592,7 +1635,7 @@ class LocalFilesystemProvider:
             except FileNotFoundError:
                 return PathState(exists=False, kind="missing")
             if stat.S_ISLNK(observed.st_mode):
-                raise CapabilityDenied(
+                raise FilesystemPathRejected(
                     f"filesystem path contains a symlink or junction: {target}"
                 )
             return self._path_state_from_stat(observed)
@@ -1643,7 +1686,10 @@ class LocalFilesystemProvider:
                     identity,
                 )
                 return self._windows_path_state_from_handle(guard.handle)
-            target_guard = _WindowsDirectoryGuard.open(target)
+            try:
+                target_guard = _WindowsDirectoryGuard.open(target)
+            except FileNotFoundError:
+                return PathState(exists=False, kind="missing")
             try:
                 self._windows_verify_handle_binding(
                     target_guard.handle,
@@ -2232,11 +2278,13 @@ class LocalFilesystemProvider:
         target: Path,
         *,
         limit: int | None,
+        window: _DirectoryWindow | None = None,
     ) -> list[DirectoryEntrySnapshot]:
         if not self._supports_dir_fd_directory_ops(require_list=True):
             return self._fallback_list_directory(
                 target,
                 limit=limit,
+                window=window,
                 windows_identity=(
                     self._windows_resolved_identity(path)
                     if os.name == "nt"
@@ -2247,20 +2295,13 @@ class LocalFilesystemProvider:
         dir_fd = self._open_directory_under_root(target)
         try:
             with os.scandir(dir_fd) as iterator:
-                names = [
-                    entry.name
-                    for entry in islice(
-                        iterator,
-                        selected_limit + (1 if reject_overflow else 0),
-                    )
-                ]
+                names = _directory_names(iterator, selected_limit + int(reject_overflow), window)
             if reject_overflow and len(names) > selected_limit:
                 raise ValidationError(
                     "filesystem directory exceeds the bounded provider listing limit"
                 )
-            selected_names = sorted(names)
             entries: list[DirectoryEntrySnapshot] = []
-            for name in selected_names:
+            for name in names:
                 stat_result = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
                 entries.append(self._directory_entry_from_stat(target, name, stat_result))
             return entries
@@ -2503,6 +2544,7 @@ class LocalFilesystemProvider:
         target: Path,
         *,
         limit: int | None,
+        window: _DirectoryWindow | None = None,
         windows_identity: _WindowsResolvedIdentity | None = None,
     ) -> list[DirectoryEntrySnapshot]:
         selected_limit, reject_overflow = self._directory_scan_limit(limit)
@@ -2538,19 +2580,12 @@ class LocalFilesystemProvider:
                 raise CapabilityDenied(f"filesystem directory path changed during validation: {target}")
             self._windows_relative_to_root_exact(opened)
             with os.scandir(target) as iterator:
-                children = [
-                    Path(entry.path)
-                    for entry in islice(
-                        iterator,
-                        selected_limit + (1 if reject_overflow else 0),
-                    )
-                ]
-            if reject_overflow and len(children) > selected_limit:
+                names = _directory_names(iterator, selected_limit + int(reject_overflow), window)
+            if reject_overflow and len(names) > selected_limit:
                 raise ValidationError(
                     "filesystem directory exceeds the bounded provider listing limit"
                 )
-            children.sort(key=lambda item: item.name)
-            return [self._directory_entry(child) for child in children]
+            return [self._directory_entry(target / name) for name in names]
         finally:
             if guard is not None:
                 guard.close()
@@ -3048,7 +3083,7 @@ class LocalFilesystemProvider:
             return os.open(name, flags, dir_fd=dir_fd)
         except OSError as exc:
             if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
-                raise CapabilityDenied(f"filesystem path contains a symlink or non-directory component: {name}") from exc
+                raise FilesystemPathRejected(f"filesystem path contains a symlink or non-directory component: {name}") from exc
             raise
 
     def _open_file_component(self, dir_fd: int, name: str, flags: int, mode: int) -> int:
@@ -3056,15 +3091,15 @@ class LocalFilesystemProvider:
             return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0), mode, dir_fd=dir_fd)
         except OSError as exc:
             if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
-                raise CapabilityDenied(f"filesystem path contains a symlink or non-file component: {name}") from exc
+                raise FilesystemPathRejected(f"filesystem path contains a symlink or non-file component: {name}") from exc
             raise
 
     def _validate_open_regular_file(self, fd: int, target: Path) -> None:
         stat_result = os.fstat(fd)
         if not stat.S_ISREG(stat_result.st_mode):
-            raise CapabilityDenied(f"filesystem path is not a regular file: {target}")
+            raise FilesystemPathRejected(f"filesystem path is not a regular file: {target}")
         if stat_result.st_nlink > 1:
-            raise CapabilityDenied(f"filesystem path is a hard link with multiple names: {target}")
+            raise FilesystemPathRejected(f"filesystem path is a hard link with multiple names: {target}")
 
     @staticmethod
     def _validate_expected_content_sha256(value: str | None) -> None:

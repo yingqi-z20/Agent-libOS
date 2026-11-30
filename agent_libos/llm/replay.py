@@ -29,6 +29,7 @@ def _check_instruction_prefix(
     requested: list[dict[str, Any]],
     current_items: list[dict[str, Any]],
     allow_legacy_coding_prefix: bool,
+    groups: list[dict[str, Any]],
 ) -> None:
     if stored == requested:
         return
@@ -44,7 +45,9 @@ def _check_instruction_prefix(
             if stored == [{"role": "system", "content": original + old_suffix}]:
                 # Keep historical provider input byte-for-byte. Supply the new
                 # system rule alongside the Host mode in this turn's snapshot.
-                current_items.insert(0, {"role": "system", "content": CODING_COMPLETION_CONTRACT})
+                contract = {"role": "system", "content": CODING_COMPLETION_CONTRACT}
+                if not any(contract in group["input_items"] for group in groups):
+                    current_items.insert(0, contract)
                 return
     raise ReplayStateError("Responses replay instruction prefix changed")
 
@@ -369,7 +372,7 @@ class LLMReplayService:
                 raise ReplayStateError("Responses replay provider, owner, or context scope changed")
             if self._payload_provider(payload) != provider:
                 raise ReplayStateError("Responses replay hosted tool provider changed")
-            _check_instruction_prefix(payload["prefix"], prefix, current_items, allow_legacy_coding_prefix)
+            _check_instruction_prefix(payload["prefix"], prefix, current_items, allow_legacy_coding_prefix, payload["groups"])
             if payload["groups"] and (self._pending_calls(payload["groups"][-1]) or not payload["groups"][-1]["validated"]):
                 raise ReplayStateError("Responses replay is waiting for durable tool outputs")
             flow_context = DataFlowContext.aggregate([DataFlowContext.from_dict(payload["flow_context"]), flow_context])

@@ -4,6 +4,7 @@ Every row renders literal, terminal-safe text. Widgets never enable markup.
 """
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
 from typing import Any
 import re
@@ -58,6 +59,14 @@ def glyph_text(state: str, frame: int = 0) -> Text:
     return Text(glyph, style=_STYLE[color])
 
 
+def _running_label(step: dict[str, Any], chinese: bool) -> str:
+    label = _RUNNING.get(step_category(step))
+    if label is not None:
+        return label[chinese]
+    name = tool_label(step.get("title") or "Tool", chinese)
+    return f"正在运行 {name}…" if chinese else f"Running {name}…"
+
+
 def activity_title(steps: list[dict[str, Any]], chinese: bool, frame: int = 0) -> Text:
     """Summarize a run of steps the way a reader scans it: counts, then what is running."""
     finished = Counter()
@@ -79,13 +88,8 @@ def activity_title(steps: list[dict[str, Any]], chinese: bool, frame: int = 0) -
     counts = ("，" if chinese else ", ").join(parts)
     title = Text()
     if running is not None:
-        category = step_category(running)
-        label = _RUNNING.get(category)
-        text = label[chinese] if label else (
-            f"正在运行 {tool_label(running.get('title') or 'Tool', True)}…" if chinese
-            else f"Running {tool_label(running.get('title') or 'Tool', False)}…")
         title.append_text(glyph_text("running", frame))
-        title.append(" " + text)
+        title.append(" " + _running_label(running, chinese))
         if counts:
             title.append("  ·  " + counts, style="dim")
     else:
@@ -140,6 +144,9 @@ class Activity(Collapsible):
     def __init__(self, steps: list[dict[str, Any]], chinese: bool) -> None:
         self.detail = Static("", markup=False)
         self.results: dict[str, Text] = {}
+        self._placeholders: dict[str, tuple[bool, str | None]] = {}
+        self._detail_lock = asyncio.Lock()
+        self._fold_revision = 0
         self.steps = steps
         self.chinese = chinese
         self.frame = 0
@@ -191,20 +198,39 @@ class Activity(Collapsible):
         if self.is_mounted:
             self.animate_spinner()
             if not self.collapsed:
-                self.run_worker(self.load_details(), group="details", exclusive=True)
+                self.run_worker(self.load_details(), group="details")
 
     async def load_details(self) -> None:
+        async with self._detail_lock:
+            if not self.collapsed and self.is_mounted:
+                await self._read_details()
+
+    async def _read_details(self) -> None:
+        fold_revision = self._fold_revision
         for step in self.steps:
-            if step.get("has_detail") and step["id"] not in self.results:
-                try:
-                    value = await self.app.call(self.app.controller.tool_detail, step["id"])
-                except Exception:
-                    # Project trust or the underlying result may have changed since the snapshot.
-                    value = "Tool result unavailable"
-                if self.collapsed or not self.is_mounted:
-                    return
-                status, _, body = value.partition("\n")
-                self.results[step["id"]] = detail_text(status, body, self.chinese)
+            if not step.get("has_detail"):
+                continue
+            key = step["id"]
+            available = bool(step.get("detail_ready"))
+            release = step.get("detail_release")
+            previous = self._placeholders.get(key)
+            if key in self.results and not (
+                previous and ((available and not previous[0]) or (release and release != previous[1]))
+            ):
+                continue
+            try:
+                value = await self.app.call(self.app.controller.tool_detail, key)
+            except Exception:
+                # Project trust or the underlying result may have changed since the snapshot.
+                value = "Tool result unavailable"
+            if self.collapsed or not self.is_mounted or fold_revision != self._fold_revision:
+                return
+            if value in {"Tool result unavailable", "Protected tool result"}:
+                self._placeholders[key] = (available, release)
+            else:
+                self._placeholders.pop(key, None)
+            status, _, body = value.partition("\n")
+            self.results[key] = detail_text(status, body, self.chinese)
         self.render_detail()
 
     async def on_collapsible_expanded(self, event: Collapsible.Expanded) -> None:
@@ -213,7 +239,9 @@ class Activity(Collapsible):
 
     def on_collapsible_collapsed(self, event: Collapsible.Collapsed) -> None:
         if event.collapsible is self:
+            self._fold_revision += 1
             self.results.clear()
+            self._placeholders.clear()
             self.render_detail()
 
 

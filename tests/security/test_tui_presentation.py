@@ -227,6 +227,7 @@ def test_tui_approval_requires_current_view_and_revision() -> None:
             presenter.respond(dict(parent, revision=parent["revision"] - 1), approved=True, answer="stale")
         presenter.respond(parent, approved=True, answer="yes", decision={"note": "private annotation"})
         assert runtime.human.get(rid).decision["answer"] == "yes"
+        assert not runtime.human.pending()
         # A new presentation owns a separate release; it cannot consume or
         # inherit the TUI's decision (including its readable answer).
         recheck = runtime.human.present_request_view(
@@ -236,6 +237,30 @@ def test_tui_approval_requires_current_view_and_revision() -> None:
         assert recheck["release_request_id"] != release["request_id"]
         assert "private?" not in json.dumps(recheck)
         assert "private annotation" not in json.dumps(recheck)
+
+
+def test_terminal_history_withholds_unreleased_output_without_opening_a_request(tmp_path, monkeypatch):
+    from agent_libos.api.tui.controller import Workbench
+    from tests.runtime.test_tui_controller import _runtime
+
+    monkeypatch.setattr(Workbench, "_schedule", lambda *_args: None)
+    with _runtime(tmp_path) as (runtime, history), closing(Workbench(runtime, history)) as bench:
+        bench.set_trust(True)
+        turn = bench.submit("finish reply")
+        pid = history.get_turn(turn).pid
+        sink = f"human:{runtime.config.runtime.default_human}:{runtime.config.runtime.terminal_channel}"
+        rule = SinkTrustRule(pattern=sink, trust_level=SinkTrustLevel.TRUSTED, max_sensitivity="secret")
+        runtime.data_flow.register_sink_trust(rule, actor="test.host", require_capability=False)
+        bench.presentation.publish(pid, "classified reply", DataFlowContext(labels=DataLabels(sensitivity="secret")))
+        bench.stop()
+        runtime.data_flow.register_sink_trust(replace(rule, trust_level=SinkTrustLevel.CONDITIONAL),
+                                             actor="test.host", replace=True, require_capability=False)
+        for _ in range(2):
+            view = bench.snapshot()
+            assert "classified reply" not in json.dumps(view)
+            assert not view["requests"]
+            assert any(item["text"] == "Protected or unavailable output" for item in view["items"])
+        assert not runtime.human.pending()
 
 
 def test_public_card_encodes_untrusted_fields_and_uses_canonical_preview() -> None:
@@ -323,3 +348,34 @@ def test_tool_card_snapshot_requires_publication_and_rechecks_current_sink():
         set_clearance("normal")
         with pytest.raises(CapabilityDenied):
             presenter.display(pid, "private", frozen)
+
+
+def test_tool_detail_refresh_marker_requires_its_exact_approved_release(tmp_path, monkeypatch):
+    from agent_libos.api.tui.controller import Workbench
+    from tests.runtime.test_tui_controller import _runtime
+
+    with _runtime(tmp_path) as (rt, history), closing(Workbench(rt, history)) as bench:
+        bench.set_trust(True)
+        monkeypatch.setattr(bench, "_schedule", lambda _turn: None)
+        turn_id = bench.submit("review the result")
+        pid = history.get_turn(turn_id).pid
+        op = rt.operations.start(kind="tool_call", name="tool.edit_text_file", actor=pid, pid=pid)
+        rt.operations.finish("succeeded", operation_id=op.operation_id)
+        flow = DataFlowContext(labels=DataLabels(sensitivity="secret"))
+        monkeypatch.setattr(bench._feedback, "read", lambda _session, _op: ("succeeded", "private receipt", flow))
+        sink = f"human:{rt.config.runtime.default_human}:{rt.config.runtime.terminal_channel}"
+        rt.data_flow.register_sink_trust(
+            SinkTrustRule(pattern=sink, trust_level=SinkTrustLevel.CONDITIONAL, max_sensitivity="secret"),
+            actor="test.host", require_capability=False,
+        )
+        assert bench.tool_detail(op.operation_id) == "Protected tool result"
+        snapshot = bench.snapshot()
+        assert "private receipt" not in json.dumps(snapshot)
+        step = next(item for item in snapshot["items"] if item["id"] == op.operation_id)
+        assert "detail_release" not in step
+        card, = snapshot["requests"]
+        bench.respond(card["id"], "approve")
+        step = next(item for item in bench.snapshot()["items"] if item["id"] == op.operation_id)
+        assert step["detail_release"] == card["request_id"]
+        assert bench.tool_detail(op.operation_id) == "succeeded\nprivate receipt"
+        assert "detail_release" not in next(item for item in bench.snapshot()["items"] if item["id"] == op.operation_id)

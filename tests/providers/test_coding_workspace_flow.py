@@ -150,6 +150,7 @@ def test_old_terminal_session_gets_workspace_skill_on_its_next_turn(tmp_path, mo
     """Reopen a pre-workspace store, replay its live PID, dispatch its queued TaskRun, and launch a new turn."""
     from hashlib import sha256
 
+    from agent_libos.llm.interactive import conversation_for, interactive_coding
     from agent_libos.models import TaskRunRetention, TaskRunSpecV1, TaskRunStatus
     from agent_libos.models.task_runs import canonical_task_run_json
     from agent_libos.modules import core
@@ -208,6 +209,16 @@ def test_old_terminal_session_gets_workspace_skill_on_its_next_turn(tmp_path, mo
         assert bench.snapshot()["session_id"] == session
         assert bench.history.get_turn(original).pid == pid
         assert not runtime.store.list_audit(actor="module:agent-libos-core:v0", action="image.replace")
+        probed = []
+        load_guidance = runtime.llm._load_project_guidance
+
+        def observe_guidance(actor):
+            probed.append(actor)
+            return load_guidance(actor)
+
+        monkeypatch.setattr(runtime.llm, "_load_project_guidance", observe_guidance)
+        with interactive_coding(runtime.process.get(live), config.runtime.coding_image_id, "owner", "cli"):
+            assert "coding workspace tools" not in conversation_for(live).instruction()
         runtime.llm.client = resumed = ReplayClient([
             completion(2, name="discover_skills", arguments={"query": "time"}),
             completion(3, name="discover_skills", arguments={"query": "time"}),
@@ -221,6 +232,7 @@ def test_old_terminal_session_gets_workspace_skill_on_its_next_turn(tmp_path, mo
         )
         assert advanced.status == TaskRunStatus.RUNNING, advanced.blockers
         assert resumed.inputs[1][0] == old.inputs[0][0]
+        assert not probed
         monkeypatch.setattr(bench, "_schedule", lambda turn_id: None)
         current = bench.submit("Find it again", request_id="new")
         new_pid = bench.history.get_turn(current).pid

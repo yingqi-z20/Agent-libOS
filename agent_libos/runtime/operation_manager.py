@@ -677,6 +677,15 @@ class OperationManager:
             return None
         return current.operation_id
 
+    @contextmanager
+    def detached(self) -> Iterator[None]:
+        """Start independent Host work without inheriting the caller's operation tree."""
+        token = _CURRENT_OPERATION.set(None)
+        try:
+            yield
+        finally:
+            _CURRENT_OPERATION.reset(token)
+
     def current(self) -> OperationRecord | None:
         operation_id = self.current_id()
         return self.store.get_operation(operation_id) if operation_id is not None else None

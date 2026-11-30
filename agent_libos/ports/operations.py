@@ -17,6 +17,9 @@ class OperationPort(Protocol):
     def current_id(self) -> str | None:
         ...
 
+    def detached(self) -> AbstractContextManager[None]:
+        ...
+
     def current(self) -> Any | None:
         ...
 

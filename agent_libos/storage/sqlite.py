@@ -9,7 +9,7 @@ import sqlite3
 import stat
 import tempfile
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import RLock, local
 from typing import Any, ClassVar, Iterator, Mapping
@@ -605,6 +605,17 @@ def open_terminal_session_index(path: Path | None, schema: str) -> sqlite3.Conne
     return conn
 
 
+@contextmanager
+def existing_terminal_session_index(path: Path, *, writable: bool = False) -> Iterator[sqlite3.Connection]:
+    """Open an existing, checked sidecar without creating a database or applying a schema."""
+    mode = "rw" if writable else "ro"
+    try:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True)) as conn:
+            yield conn
+    except sqlite3.DatabaseError as exc:
+        raise ValidationError(f"Cannot access the private terminal session index: {path.name}") from exc
+
+
 class _SQLiteRuntimeLease:
     def __init__(
         self,
@@ -632,6 +643,10 @@ class SQLiteStore(SQLRuntimeStore):
     KEYSET_TEXT_COLLATION = "BINARY"
     _failed_owner_lock: ClassVar[RLock] = RLock()
     _failed_owners: ClassVar[dict[tuple[int, int], "SQLiteStore"]] = {}
+
+    def terminal_history_identity(self) -> None:
+        # SQLite sidecars already bind to the canonical file target.
+        return None
 
     def __init__(
         self,

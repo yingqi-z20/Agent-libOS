@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 from agent_libos.config import DEFAULT_CONFIG
@@ -51,6 +51,7 @@ class ProjectedEventBatch:
     omitted_counts: dict[str, int]
     resource_usage_delta: dict[str, int | float]
     summary: dict[str, Any]
+    host_resource_usage_delta: dict[str, int | float] = field(default_factory=dict)
 
     @property
     def events(self) -> list[dict[str, Any]]:
@@ -84,6 +85,8 @@ class ProjectedEventBatch:
         }
         if self.resource_usage_delta:
             summary_payload["resource_usage_delta"] = self.resource_usage_delta
+        if self.host_resource_usage_delta:
+            summary_payload["host_resource_usage_delta"] = self.host_resource_usage_delta
         return [
             *self.visible_records,
             {
@@ -101,6 +104,8 @@ class ProjectedEventBatch:
             projected["omitted_evidence_event_counts"] = self.omitted_counts
         if self.resource_usage_delta:
             projected["resource_usage_delta"] = self.resource_usage_delta
+        if self.host_resource_usage_delta:
+            projected["host_resource_usage_delta"] = self.host_resource_usage_delta
         return projected
 
     def canonical_json(self) -> str:
@@ -137,6 +142,7 @@ def project_prompt_events(
     omitted_counts: dict[str, int] = {}
     omitted_descriptors: list[dict[str, Any]] = []
     resource_usage_delta: dict[str, int | float] = {}
+    host_resource_usage_delta: dict[str, int | float] = {}
     represented_type_counts: dict[str, int] = {}
     payload_truncated_count = 0
 
@@ -150,7 +156,7 @@ def project_prompt_events(
             omitted_descriptors.append(_event_digest_descriptor(event))
             if event.type == EventType.RESOURCE_CHARGED:
                 _accumulate_resource_usage(
-                    resource_usage_delta,
+                    host_resource_usage_delta if event.payload.get("initiated_by") == "cli.host" else resource_usage_delta,
                     event.payload.get("usage"),
                 )
             continue
@@ -191,6 +197,7 @@ def project_prompt_events(
         represented_through_event_id=represented_through_event_id,
         omitted_counts=dict(sorted(omitted_counts.items())),
         resource_usage_delta=dict(sorted(resource_usage_delta.items())),
+        host_resource_usage_delta=dict(sorted(host_resource_usage_delta.items())),
         summary=summary,
     )
 

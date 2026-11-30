@@ -6,7 +6,7 @@ from codecs import getincrementalencoder
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from agent_libos.models.exceptions import ProviderHostError
+from agent_libos.models.exceptions import CapabilityDenied, FilesystemPathRejected, ProviderHostError
 from agent_libos.utils.ids import new_id
 
 
@@ -126,7 +126,10 @@ def public_error_envelope(
                 correlation_id=new_id("corr"),
             )
         if envelope is None:
-            error_type = type(error).__name__
+            # The filesystem's metadata-only rejection certifies an internal
+            # settlement outcome. It shares the public identity of other denials.
+            public_type = CapabilityDenied if type(error) is FilesystemPathRejected else type(error)
+            error_type = public_type.__name__
             envelope = PublicErrorEnvelope(
                 code=code if _is_public_identifier(code) else "internal_error",
                 error_type=(

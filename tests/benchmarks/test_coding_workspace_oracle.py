@@ -31,6 +31,10 @@ class Extra(unittest.TestCase):
     path.write_text(previous + new_test)
     assert not verify(project, [], baseline)["new_regression_catches_original"]
 
+    copied = new_test.replace('parse_fields("nonempty"), ["nonempty"]', 'len(parse_fields("   ")), 0')
+    path.write_text(previous + copied)
+    assert not verify(project, [], baseline)["new_regression_catches_original"]
+
     path.write_text(previous + new_test.replace('parse_fields("nonempty"), ["nonempty"]', 'parse_fields(""), []'))
     assert verify(project, [], baseline)["new_regression_catches_original"]
 
