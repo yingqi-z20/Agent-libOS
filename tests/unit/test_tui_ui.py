@@ -114,14 +114,16 @@ def test_explicit_project_trust_then_approval_uses_projected_id() -> None:
         bench.state["trusted"] = False
         app = WorkbenchApp(bench, language="en")
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.pause()
+            await app.workers.wait_for_complete()
             app.composer.load_text("work on the project")
             await pilot.press("enter", "enter")
             await pilot.pause()
             assert not bench.sent
             assert app.composer.text == "work on the project"
             await pilot.press("enter", "down", "enter")
-            await pilot.pause()
+            # Granting trust starts a second worker to submit the pending draft.
+            while app.workers:
+                await app.workers.wait_for_complete()
             assert bench.state["trusted"]
             assert len(bench.sent) == 1
             bench.state["requests"] = [{
@@ -130,8 +132,9 @@ def test_explicit_project_trust_then_approval_uses_projected_id() -> None:
             }]
             await app.refresh_view()
             button = next(iter(app.query_one(Approval).actions))
-            button.press()
-            await pilot.pause()
+            button.focus()
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
             assert bench.decisions == [("r@revision2", "reject", "")]
             assert not list(app.query(Approval))
 
