@@ -10947,6 +10947,31 @@ class SQLRuntimeStore:
         )
         return self._row_to_task_run_ledger_item(rows[0]) if rows else None
 
+    def list_task_run_replay_sources(
+        self, run_id: str, pid: str, call_id: str, *, before_seq: int | None, limit: int,
+    ) -> list[TaskRunLedgerItem]:
+        """Page source references backwards from an existing transcript's call."""
+        size = self._task_run_page_limit(
+            limit, default=self.config.task_runs.ledger_page_size,
+            hard_limit=self.config.task_runs.ledger_page_hard_limit, label="TaskRun replay sources",
+        )
+        params: list[Any] = [run_id, pid]
+        if before_seq is None:
+            boundary = """seq <= (
+                SELECT MAX(seq) FROM task_run_ledger WHERE run_id = ? AND pid = ?
+                AND kind = 'llm_turn' AND status = 'result_staged' AND llm_call_id = ?
+            )"""
+            params.extend([run_id, pid, call_id])
+        else:
+            boundary = "seq < ?"
+            params.append(before_seq)
+        rows = self._query(
+            "SELECT * FROM task_run_ledger WHERE run_id = ? AND pid = ? AND kind = 'llm_turn' "
+            "AND status IN ('result_staged', 'provider_continuation') "
+            f"AND {boundary} ORDER BY seq DESC LIMIT ?", [*params, size],
+        )
+        return [self._row_to_task_run_ledger_item(row) for row in rows]
+
     def list_task_run_ledger(
         self,
         run_id: str,
@@ -14343,6 +14368,7 @@ class SQLRuntimeStore:
         self,
         *,
         pid: str | None = None,
+        name: str | None = None,
         root_operation_id: str | None = None,
         roots_only: bool = False,
         state: str | None = None,
@@ -14354,6 +14380,9 @@ class SQLRuntimeStore:
         if pid is not None:
             clauses.append("pid = ?")
             params.append(pid)
+        if name is not None:
+            clauses.append("name = ?")
+            params.append(name)
         if root_operation_id is not None:
             clauses.append("root_operation_id = ?")
             params.append(root_operation_id)

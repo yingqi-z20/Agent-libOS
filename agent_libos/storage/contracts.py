@@ -849,6 +849,10 @@ class TaskRunBackendProtocol(Protocol):
         item_id: str,
     ) -> TaskRunLedgerItem | None: ...
 
+    def list_task_run_replay_sources(
+        self, run_id: str, pid: str, call_id: str, *, before_seq: int | None, limit: int,
+    ) -> list[TaskRunLedgerItem]: ...
+
     def list_task_run_ledger(
         self,
         run_id: str,
@@ -1168,6 +1172,7 @@ class OperationRepositoryProtocol(Protocol):
         self,
         *,
         pid: str | None = None,
+        name: str | None = None,
         root_operation_id: str | None = None,
         roots_only: bool = False,
         state: str | None = None,
@@ -2476,6 +2481,7 @@ class OperationEvidenceBackendProtocol(TransactionBackendProtocol, Protocol):
         self,
         *,
         pid: str | None = None,
+        name: str | None = None,
         root_operation_id: str | None = None,
         roots_only: bool = False,
         state: str | None = None,

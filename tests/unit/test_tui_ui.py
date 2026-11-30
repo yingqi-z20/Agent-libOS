@@ -3,15 +3,20 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
+from unittest.mock import patch
 
 from textual import events
 from textual.widgets import Collapsible, OptionList
 
 from agent_libos.api.tui.app import Activity, Approval, WorkbenchApp
 from agent_libos.api.tui.ui_dialogs import Picker, ReviewScreen
+from agent_libos.config import DEFAULT_CONFIG
 
 
 class WorkbenchFixture:
+    config = DEFAULT_CONFIG
+
     def __init__(self) -> None:
         self.state = {
             "project": "/tmp/示例", "trusted": True, "model": "local", "status": "ready",
@@ -50,6 +55,19 @@ class WorkbenchFixture:
         self.state["session_id"] = session_id
 
 
+def test_poll_timer_uses_host_interval() -> None:
+    async def scenario():
+        bench = WorkbenchFixture()
+        bench.config = replace(DEFAULT_CONFIG, gui=replace(DEFAULT_CONFIG.gui, tui_poll_interval_s=1.25))
+        app = WorkbenchApp(bench, language="en")
+        with patch.object(app, "set_interval", wraps=app.set_interval) as timer:
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                timer.assert_any_call(1.25, app.poll)
+
+    asyncio.run(scenario())
+
+
 def test_composer_and_filtered_pickers_support_cjk_newlines_and_paste() -> None:
     async def scenario():
         bench = WorkbenchFixture()
@@ -76,6 +94,29 @@ def test_composer_and_filtered_pickers_support_cjk_newlines_and_paste() -> None:
             await pilot.pause()
             assert isinstance(app.screen, Picker)
             assert app.screen.matches[0].label.endswith("TEST_KEY")
+
+    asyncio.run(scenario())
+
+
+def test_typing_a_literal_at_sign_does_not_open_the_attachment_picker() -> None:
+    async def scenario():
+        app = WorkbenchApp(WorkbenchFixture(), language="en")
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            for prefix in ("explain `", "escaped \\", "```python\n", "~~~\n", "user",
+                           "> ~~~python\n> ", "1. Example\n\n   - ```python\n\n     "):
+                app.composer.load_text("")
+                app.composer.post_message(events.Paste(prefix))
+                await pilot.pause()
+                await pilot.press("@")
+                assert app.composer.text == prefix + "@"
+                assert not isinstance(app.screen, Picker)
+            app.composer.load_text("")
+            app.composer.post_message(events.Paste("```\n@literal\n```\nSee "))
+            await pilot.pause()
+            await pilot.press("@")
+            await pilot.pause()
+            assert isinstance(app.screen, Picker)
 
     asyncio.run(scenario())
 
@@ -387,4 +428,39 @@ def test_expanding_coding_steps_presents_edit_diff_and_nonzero_command_receipt()
             assert opened == ["a", "b"]
             assert "+new" in str(activity.detail.content)
             assert "exit  1" in str(activity.detail.content)
+    asyncio.run(scenario())
+
+
+def test_detail_read_refused_during_expand_or_refresh_keeps_workbench_usable() -> None:
+    from agent_libos.models.exceptions import CapabilityDenied
+
+    async def scenario():
+        bench = WorkbenchFixture()
+        step = {"id": "first", "kind": "tool", "title": "edit_text_file", "turn_id": "t",
+                "text": "completed", "has_detail": True}
+        bench.state["items"] = [step]
+        opened = []
+
+        def denied(key):
+            opened.append(key)
+            raise CapabilityDenied("private backend detail")
+
+        bench.tool_detail = denied
+        app = WorkbenchApp(bench, language="en")
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            activity = app.query_one(Activity)
+            activity.collapsed = False
+            await pilot.pause()
+            assert activity.results == {"first": "Tool result unavailable"}
+            bench.state["items"].append(dict(step, id="next"))
+            await app.refresh_view()
+            await app.workers.wait_for_complete()
+            assert opened == ["first", "next"]
+            assert activity.results["next"] == "Tool result unavailable"
+            assert "private" not in str(activity.detail.content)
+            app.composer.focus()
+            await pilot.press("a")
+            assert app.composer.text == "a"
+
     asyncio.run(scenario())

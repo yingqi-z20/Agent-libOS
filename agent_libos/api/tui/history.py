@@ -8,7 +8,9 @@ from pathlib import Path
 
 from agent_libos.config import DEFAULT_CONFIG, AgentLibOSConfig
 from agent_libos.models.exceptions import ValidationError
-from agent_libos.storage.factory import resolve_store_target, validate_store_target_workspace_isolation
+from agent_libos.storage.factory import (
+    TUI_STORE_DIRECTORY, ensure_private_tui_directory, resolve_store_target, validate_store_target_workspace_isolation,
+)
 from agent_libos.storage.tui_history import Command, HistoryPage, Session, TerminalSessionStore, Turn, index_fingerprint
 
 __all__ = ["Command", "History", "HistoryPage", "Session", "Turn", "project_runtime_path"]
@@ -37,12 +39,15 @@ def _check_private(path: Path, *, directory: bool) -> None:
 def _private_database(workspace: Path, filename: str, state_dir: Path | None, *, create_leaf: bool) -> Path:
     if state_dir is None:
         home = Path.home().resolve(strict=True)
-        directories = [home / ".agent-libos", home / ".agent-libos" / "tui"]
+        directory = home.joinpath(*TUI_STORE_DIRECTORY)
     else:
-        directories = [state_dir.absolute()]
-    path = directories[-1] / filename
+        home = None
+        directory = state_dir.absolute()
+    path = directory / filename
     validate_store_target_workspace_isolation(path, workspace_root=workspace)
-    for directory in directories:
+    if home is not None:
+        ensure_private_tui_directory(home)
+    else:
         directory.mkdir(mode=0o700, exist_ok=True)
         _check_private(directory, directory=True)
     if create_leaf:

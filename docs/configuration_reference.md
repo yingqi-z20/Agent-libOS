@@ -69,7 +69,7 @@ PY
 | `runtime.store_dsn` | `str \| None` | `null` | — |
 | `runtime.workspace_namespace` | `str` | `"workspace"` | — |
 | `runtime.default_image_id` | `str` | `"base-agent:v0"` | — |
-| `runtime.coding_image_id` | `str` | `"coding-agent:v0"` | — |
+| `runtime.coding_image_id` | `str` | `"coding-agent:v1"` | — |
 | `runtime.default_human` | `str` | `"owner"` | — |
 | `runtime.terminal_channel` | `str` | `"terminal"` | — |
 | `runtime.run_until_idle_max_quanta` | `int \| None` | `null` | quanta |
@@ -121,6 +121,8 @@ PY
 | `gui.snapshot_string_max_chars` | `int` | `8192` | characters |
 | `gui.sse_payload_max_bytes` | `int` | `262144` | bytes |
 | `gui.agent_rating_comment_max_chars` | `int` | `2000` | characters |
+| `gui.tui_poll_interval_s` | `StrictFloat` | `0.65` | seconds |
+| `gui.tui_history_page_size` | `StrictInt` | `8` | — |
 
 ## `capability`
 

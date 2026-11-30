@@ -377,6 +377,7 @@ class TaskRunRepository(_RepositoryFacade):
             "update_task_run_command_result",
             "append_task_run_ledger_item",
             "get_task_run_ledger_item",
+            "list_task_run_replay_sources",
             "list_task_run_ledger",
             "insert_task_run_link",
             "list_task_run_links",
@@ -4185,6 +4186,7 @@ class EvidenceRepository(_RepositoryFacade):
         self,
         *,
         pid: str | None = None,
+        name: str | None = None,
         root_operation_id: str | None = None,
         roots_only: bool = False,
         state: str | None = None,
@@ -4193,6 +4195,7 @@ class EvidenceRepository(_RepositoryFacade):
     ) -> list[OperationRecord]:
         return self._operation_backend.list_operations(
             pid=pid,
+            name=name,
             root_operation_id=root_operation_id,
             roots_only=roots_only,
             state=state,

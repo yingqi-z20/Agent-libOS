@@ -86,6 +86,26 @@ def test_approved_command_publishes_gated_output_once(workbench):
     assert any(row.action == "primitive.shell.run" for row in rt.audit.trace())
 
 
+def test_host_helpers_do_not_run_agent_quanta(workbench):
+    rt, history, ops, session, presentation, shell = workbench
+    ops.set_trusted(True)
+    workspace = ops.actor_pid
+    pending = ops.execute("pytest -q", session, "cmd")
+    command = history.get_command("cmd").pid
+    presentation.respond(presentation.view(pending.request_id), approved=True)
+
+    turn = rt.process.spawn(goal="coding task", authority_manifest=ops.manifest({}))
+    assert rt.scheduler.runnable_pids() == [turn]
+    for pid in (workspace, command):
+        assert rt.run_process_once(pid)["skipped"]
+        assert rt.run_process_until_idle(pid, max_quanta=1) == []
+        assert not rt.store.list_llm_calls(pid=pid)
+        assert not any(row.action == "scheduler.run_quantum" for row in rt.audit.trace(target=f"process:{pid}"))
+    assert not shell.calls
+    assert ops.resume_command("cmd").status == "completed"
+    assert shell.calls == [["pytest", "-q"]]
+
+
 def test_rejected_command_and_unknown_dispatch_are_not_retried(workbench):
     rt, _, ops, session, presentation, shell = workbench
     ops.set_trusted(True)

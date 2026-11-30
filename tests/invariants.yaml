@@ -3,10 +3,13 @@
   "invariants": [
     {
       "id": "optional-coding-observations-preserve-finite-grants",
-      "title": "Automatic guidance reads and CLI snapshots preserve finite grants for the process's requested work.",
+      "title": "Guidance, CLI snapshots and compound searches preserve finite grants for single operations.",
       "lane": "security",
       "node_ids": [
         "tests/security/test_coding_workspace.py::test_automatic_guidance_preserves_the_requested_finite_read",
+        "tests/security/test_coding_workspace.py::test_compound_search_skips_ask_policy_without_enqueuing_an_approval",
+        "tests/security/test_coding_workspace.py::test_compound_search_leaves_one_time_approval_for_single_path_read",
+        "tests/security/test_coding_workspace.py::test_guidance_skips_unaffordable_content_and_retries_with_room",
         "tests/security/test_interactive_coding_flow.py::test_cli_observation_preserves_finite_read_grants[workspace]",
         "tests/security/test_interactive_coding_flow.py::test_cli_observation_preserves_finite_read_grants[file]",
         "tests/security/test_interactive_coding_flow.py::test_cli_observation_preserves_finite_read_grants[git]"
@@ -23,22 +26,44 @@
       "benchmark_attack_classes": []
     },
     {
+      "id": "coding-guidance-respects-data-flow-and-view",
+      "title": "Automatic guidance checks process and model clearance and follows the active process view.",
+      "lane": "security",
+      "node_ids": [
+        "tests/security/test_coding_workspace.py::test_optional_guidance_rechecks_sink_and_manifest_before_read",
+        "tests/security/test_coding_workspace.py::test_replaced_view_reloads_scoped_guidance_once[exec]",
+        "tests/security/test_coding_workspace.py::test_replaced_view_reloads_scoped_guidance_once[restore]"
+      ],
+      "benchmark_attack_classes": []
+    },
+    {
       "id": "interactive-model-change-rechecks-egress",
       "title": "Rebinding a parked root to another model still checks its labeled historical context before provider dispatch.",
       "lane": "security",
       "node_ids": [
-        "tests/security/test_interactive_coding_flow.py::test_switching_a_parked_pid_checks_secret_history_before_new_provider_call"
+        "tests/security/test_interactive_coding_flow.py::test_switching_a_parked_pid_checks_secret_history_before_new_provider_call",
+        "tests/security/test_interactive_coding_flow.py::test_cli_history_goal_requires_current_model_clearance[True]",
+        "tests/security/test_interactive_coding_flow.py::test_cli_history_goal_requires_current_model_clearance[False]"
       ],
       "benchmark_attack_classes": []
     },
     {
       "id": "interactive-coding-handoff",
-      "title": "Only a delivered reply followed by a matching human mailbox wait seals an interactive turn. Retries retain their original turn and PID budgets span handoffs.",
+      "title": "Only a delivered reply followed by a matching human mailbox wait seals an interactive turn. Retries retain their original turn, PID budgets span handoffs, and a restart releases its successor only after the previous tree finishes cleanup.",
       "lane": "runtime",
       "node_ids": [
         "tests/runtime/test_interactive_coding.py::test_only_delivered_output_followed_by_exact_human_wait_seals_a_turn",
         "tests/providers/test_interactive_coding_entrypoints.py::test_cli_stop_and_restart_freeze_edit_and_command_receipts",
+        "tests/providers/test_interactive_coding_entrypoints.py::test_cli_restart_rolls_back_unpublished_successor_if_old_tree_cannot_stop",
+        "tests/providers/test_interactive_coding_entrypoints.py::test_cli_restart_preparation_failure_preserves_old_tree",
         "tests/runtime/test_interactive_coding.py::test_external_wake_is_reported_before_explicit_restart",
+        "tests/runtime/test_tui_controller.py::test_restart_retries_the_original_tree_before_releasing_a_successor[cleanup-error]",
+        "tests/runtime/test_tui_controller.py::test_restart_retries_the_original_tree_before_releasing_a_successor[reopen]",
+        "tests/runtime/test_tui_controller.py::test_reopen_releases_only_the_admitted_restart_pause",
+        "tests/runtime/test_tui_controller.py::test_retry_after_restart_dispatch_error_uses_the_admitted_pid[resume]",
+        "tests/runtime/test_tui_controller.py::test_retry_after_restart_dispatch_error_uses_the_admitted_pid[schedule]",
+        "tests/runtime/test_tui_controller.py::test_restart_finds_the_claimed_pid_after_staging_and_cancellation_fail[True]",
+        "tests/runtime/test_tui_controller.py::test_unconfirmed_restart_cannot_retire_another_turn_from_its_index_refs",
         "tests/runtime/test_interactive_coding.py::test_retried_first_input_of_continuation_repairs_the_committed_message_id",
         "tests/runtime/test_interactive_coding.py::test_prompt_scope_excludes_other_roots_child_taskrun_and_plain_runs",
         "tests/runtime/test_interactive_coding.py::test_budget_stop_rejects_plain_text_and_restart_creates_fresh_authority"
@@ -86,6 +111,7 @@
         "tests/security/test_tui_presentation.py::test_tool_card_snapshot_requires_publication_and_rechecks_current_sink",
         "tests/security/test_tui_operations.py::test_project_trust_authority_and_revocation",
         "tests/security/test_tui_operations.py::test_approved_command_publishes_gated_output_once",
+        "tests/security/test_tui_operations.py::test_host_helpers_do_not_run_agent_quanta",
         "tests/security/test_tui_operations.py::test_rejected_command_and_unknown_dispatch_are_not_retried",
         "tests/security/test_tui_operations.py::test_reopen_reconciles_approval_and_committed_command_without_reexecution",
         "tests/security/test_filesystem_directory_tools.py::TestFilesystemDirectoryTool::test_filesystem_primitive_enforces_read_limits_without_tool_schema",
@@ -911,6 +937,7 @@
       "title": "Persistent SQLite RuntimeStores are rejected before database, lease, or sidecar creation when their Host-canonical path is inside the effective local model workspace.",
       "lane": "security",
       "node_ids": [
+        "tests/unit/test_tui_history.py::test_default_directory_rejects_link_without_tightening_target",
         "tests/unit/test_tui_history.py::test_rejects_state_under_project_before_writing",
         "tests/unit/test_tui_history.py::test_rejects_linked_state_sidecar_without_touching_target",
         "tests/security/test_runtime_store_workspace_isolation.py::test_runtime_store_overlap_rejected_before_sqlite_side_effects[relative]",
@@ -3955,6 +3982,11 @@
         "tests/runtime/test_responses_replay_executor.py::test_runtime_replays_reasoning_and_tool_result_once_without_public_ciphertext[libos_default]",
         "tests/runtime/test_responses_replay_executor.py::test_runtime_replays_reasoning_and_tool_result_once_without_public_ciphertext[image_only]",
         "tests/runtime/test_responses_replay_executor.py::test_runtime_reopens_private_reasoning_without_repeating_provider_or_tool",
+        "tests/runtime/test_responses_replay_lifecycle.py::test_coding_replay_survives_interactive_attach_and_detach[current-cache_optimized_v2]",
+        "tests/runtime/test_responses_replay_lifecycle.py::test_coding_replay_survives_interactive_attach_and_detach[previous-interactive-legacy_v1]",
+        "tests/runtime/test_responses_replay_lifecycle.py::test_coding_replay_survives_interactive_attach_and_detach[previous-one-shot-legacy_v1]",
+        "tests/providers/test_interactive_coding_entrypoints.py::test_native_replay_rejects_profile_change_before_followup_admission",
+        "tests/providers/test_coding_workspace_flow.py::test_old_terminal_session_gets_workspace_skill_on_its_next_turn",
         "tests/runtime/test_responses_replay_lifecycle.py::test_context_object_refresh_preserves_replay_across_quanta[legacy_v1]",
         "tests/runtime/test_responses_replay_lifecycle.py::test_context_object_refresh_preserves_replay_across_quanta[cache_optimized_v2]",
         "tests/runtime/test_responses_replay_lifecycle.py::test_exec_starts_replay_with_current_image_and_goal[same-image-image_only]",
@@ -4226,6 +4258,9 @@
       "title": "Host-authored manifests use closed, strictly typed inputs and bound launch grants, requests, expiry, child transitions, budgets, and effect classes without image auto-grants.",
       "lane": "runtime",
       "node_ids": [
+        "tests/providers/test_interactive_coding_entrypoints.py::test_cli_restart_recompiles_launch_ceiling_without_spent_or_revoked_grants",
+        "tests/providers/test_interactive_coding_entrypoints.py::test_cli_restart_preserves_restrictions_when_compiling_fresh_authority[deny]",
+        "tests/providers/test_interactive_coding_entrypoints.py::test_cli_restart_preserves_restrictions_when_compiling_fresh_authority[ask]",
         "tests/runtime/test_authority_manifest.py::test_image_requirements_are_declared_but_not_granted_by_default",
         "tests/self_evolution/test_mini_swe_agent_image.py::TestMiniSWEAgentImage::test_declared_capabilities_are_advisory_not_bootstrap_grants",
         "tests/runtime/test_authority_manifest.py::test_manifest_expiry_denies_unrestricted_effects_but_absent_and_live_manifests_allow",
@@ -4484,6 +4519,12 @@
         "tests/runtime/test_store_contract.py::test_prepared_recovery_handler_store_write_rolls_back_with_intent_and_reservation[sqlite-file]",
         "tests/runtime/test_store_contract.py::test_prepared_recovery_handler_store_write_rolls_back_with_intent_and_reservation[postgres]",
         "tests/runtime/test_protected_operation_sdk.py::test_sdk_recovery_restores_prepared_human_output_claim",
+        "tests/security/test_tui_presentation.py::test_prepared_display_snapshot_reopens_without_reverting_delivery[tui_display]",
+        "tests/security/test_tui_presentation.py::test_prepared_display_snapshot_reopens_without_reverting_delivery[cli_legacy_display]",
+        "tests/security/test_tui_presentation.py::test_prepared_display_snapshot_reopens_without_reverting_delivery[tui_history]",
+        "tests/security/test_tui_presentation.py::test_prepared_display_snapshot_reopens_without_reverting_delivery[gui_history]",
+        "tests/security/test_tui_presentation.py::test_prepared_display_snapshot_reopens_without_reverting_delivery[tui_question]",
+        "tests/security/test_tui_presentation.py::test_unbound_prepared_output_is_refused",
         "tests/security/test_filesystem_directory_tools.py::TestFilesystemDirectoryTool::test_write_local_type_rejection_finalizes_read_only_state_effect",
         "tests/runtime/test_pty_module.py::TestPtyModule::test_pty_sdk_enter_failure_releases_pending_session_capacity",
         "tests/runtime/test_pty_module.py::TestPtyModule::test_pty_background_reader_uses_runtime_internal_ingest_operation",
@@ -5060,6 +5101,8 @@
       "title": "Every committed terminal process owns an idempotent durable cleanup intent whose independent phases survive failures and reopen recovery, while recovery uses hard-bounded keyset pages and bounded diagnostics.",
       "lane": "runtime",
       "node_ids": [
+        "tests/providers/test_interactive_coding_entrypoints.py::test_cli_restart_retries_failed_terminal_cleanup_for_child",
+        "tests/providers/test_interactive_coding_entrypoints.py::test_interactive_cli_can_retry_restart_after_root_cleanup_failure",
         "tests/runtime/test_process_terminal_cleanup.py::test_exit_cleanup_failure_is_durable_idempotent_and_retryable",
         "tests/runtime/test_process_terminal_cleanup.py::test_process_exit_tool_reports_committed_outcome_when_cleanup_fails",
         "tests/runtime/test_process_terminal_cleanup.py::test_repeated_cancel_retries_failed_cleanup_without_second_terminal_outcome",

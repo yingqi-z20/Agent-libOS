@@ -6,6 +6,7 @@ import os
 import pytest
 import psutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -1000,26 +1001,33 @@ class TestResourceProviderSubstrate:
     ) -> None:
         if sys.platform == "win32":
             pytest.skip("POSIX PTY initialization containment is platform-specific")
-        marker = f"PTY_PROVIDER_INIT_FAILURE_{time.monotonic_ns()}"
+        spawned: list[subprocess.Popen[bytes]] = []
+        real_popen = subprocess.Popen
+
+        def record_spawn(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+            proc = real_popen(*args, **kwargs)
+            spawned.append(proc)
+            return proc
+
         with tempfile.TemporaryDirectory() as temp_dir:
             provider = LocalPtyProvider(temp_dir)
 
             def fail_set_blocking(_fd: int, _blocking: bool) -> None:
                 raise OSError("simulated post-spawn PTY initialization failure")
 
+            monkeypatch.setattr("modules.pty.pty_module.subprocess.Popen", record_spawn)
             monkeypatch.setattr(os, "set_blocking", fail_set_blocking)
             try:
                 with pytest.raises(OSError, match="post-spawn PTY initialization failure"):
-                    provider.spawn([sys.executable, "-c", "import time; time.sleep(60)", marker])
+                    provider.spawn([sys.executable, "-c", "import time; time.sleep(60)"])
 
-                deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline and _processes_with_marker(marker):
-                    time.sleep(0.05)
-                assert _processes_with_marker(marker) == []
+                child, = spawned
+                assert child.wait(timeout=3.0) != 0
             finally:
-                for proc in _processes_with_marker(marker):
-                    with contextlib.suppress(psutil.Error):
+                for proc in spawned:
+                    if proc.poll() is None:
                         proc.kill()
+                        proc.wait(timeout=3.0)
 
     def test_local_pty_provider_permission_denied_group_signal_uses_tree_fallback(
         self,
@@ -1183,12 +1191,17 @@ class RecordingFilesystemProvider:
 def _processes_with_marker(marker: str) -> list[psutil.Process]:
     matches: list[psutil.Process] = []
     current_pid = os.getpid()
-    for proc in psutil.process_iter(["pid", "cmdline"]):
+    for proc in psutil.process_iter():
         if proc.pid == current_pid:
             continue
         try:
-            cmdline = proc.info.get("cmdline") or []
-        except psutil.Error:
+            cmdline = proc.cmdline()
+        except (psutil.Error, PermissionError):
+            continue
+        except SystemError as exc:
+            # macOS psutil can wrap permission errors for unrelated processes.
+            if not isinstance(exc.__cause__ or exc.__context__, PermissionError):
+                raise
             continue
         if marker in " ".join(str(part) for part in cmdline):
             matches.append(proc)

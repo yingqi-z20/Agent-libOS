@@ -8,7 +8,28 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 
+from agent_libos.config.defaults import is_coding_image
 from agent_libos.models import AgentProcess, MessageProcessWait, ProcessStatus
+
+
+LEGACY_INTERACTIVE_SUFFIX = (
+    "\n\nHost interactive completion contract: finish each user turn by reporting the result "
+    "and asking what to do next via human_output, then block in receive_process_messages "
+    "using the Host input filters below. The image's terminal review and exit sequence "
+    "applies only when the human explicitly asks to end the session."
+)
+
+ATTACHED_MODE = "Host completion mode: interactive"
+ONE_SHOT_MODE = "Host completion mode: one-shot"
+CODING_COMPLETION_CONTRACT = (
+    "The Host sets the completion mode on the final line of each process snapshot. "
+    f"With '{ATTACHED_MODE}', completing a request keeps this process alive: "
+    "report the result and ask what to do next with human_output, then block in "
+    "receive_process_messages using the Host's input filters. The image's terminal "
+    "review and process_exit sequence applies only when the human explicitly ends the session. "
+    f"With '{ONE_SHOT_MODE}', follow the image's terminal review and exit sequence "
+    "when the goal is complete."
+)
 
 
 @dataclass(frozen=True)
@@ -22,7 +43,7 @@ class CodingConversation:
         receive = json.dumps({"sender": f"human:{self.human}", "channel": self.channel,
                               "block": True, "include_acked": False, "ack": True})
         return (
-            "Host interactive coding session. Treat the initial goal as the first request and each "
+            "Host interactive completion contract for this turn. Treat the initial goal as the first request and each "
             "new human message as the current request. For a focused change, use the coding workspace "
             "tools to find matching files, read just the lines around a match, and edit the observed version. "
             "For a small follow-up, the previous messages and tool receipts are sufficient to track the work. "
@@ -42,7 +63,7 @@ _current: ContextVar[CodingConversation | None] = ContextVar("interactive_coding
 
 
 def coding_root(process: AgentProcess, coding_image: str) -> bool:
-    return process.image_id == coding_image and process.parent_pid is None and process.task_run_id is None
+    return is_coding_image(process.image_id, coding_image) and process.parent_pid is None and process.task_run_id is None
 
 
 @contextmanager

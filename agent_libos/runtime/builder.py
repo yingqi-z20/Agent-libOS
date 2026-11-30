@@ -5538,6 +5538,7 @@ class RuntimeBuilder(Generic[RuntimeT]):
             skip_pid=lambda pid: (
                 host.object_tasks.is_runner_pid(pid)
                 or host.task_runs.should_skip_pid(pid)
+                or host.authority_manifests.is_host_terminal_helper(pid)
             ),
             cancel_process=host.process.cancel,
             blocking_work=host.blocking_work,

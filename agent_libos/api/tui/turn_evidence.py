@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from agent_libos.llm.interactive import waiting_for_input
 from agent_libos.models.human import is_committed_output
-from agent_libos.models import AgentProcess, ProcessMessageStatus
+from agent_libos.models import AgentProcess, OperationRecord, ProcessMessageStatus
 from .history import History, Turn
 
 if TYPE_CHECKING:
@@ -82,7 +82,7 @@ class TurnEvidence:
                     refs.append(("human_request", req.request_id))
         return refs
 
-    def operations(self, turn: Turn, pid: str, refs: dict[str, list[str]]):
+    def operations(self, turn: Turn, pid: str, refs: dict[str, list[str]]) -> list[OperationRecord]:
         if "sealed_at" in refs:
             ids = dict.fromkeys([*refs.get("operation", []), *refs.get("coding_step", [])])
             return [op for key in ids if (op := self._evidence.get_operation(key)) and op.pid == pid]

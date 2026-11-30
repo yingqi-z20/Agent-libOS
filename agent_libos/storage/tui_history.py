@@ -183,14 +183,20 @@ class TerminalSessionStore:
                 raise ValidationError("TUI turn id reused with a different intent")
             return turn
 
-    def bind_pid(self, turn_id: str, pid: str) -> None:
+    def bind_pid(self, turn_id: str, pid: str, *, pending_input: tuple[str, str] | None = None) -> None:
+        status = "unknown" if pending_input else "running"
         with self._lock, self._sql:
             bound = self._sql.execute(
-                "UPDATE turns SET pid=?, status='running' WHERE id=? AND pid IS NULL AND status='prepared'",
-                (pid, turn_id),
+                "UPDATE turns SET pid=?, status=? WHERE id=? AND pid IS NULL "
+                "AND (status='prepared' OR (kind='restart' AND status='unknown'))",
+                (pid, status, turn_id),
             )
             if not bound.rowcount and self._sql.execute("SELECT pid FROM turns WHERE id=?", (turn_id,)).fetchone() != (pid,):
                 raise ValidationError("TUI turn process identity conflict")
+            if pending_input:
+                correlation, digest = pending_input
+                self._sql.executemany("INSERT OR IGNORE INTO refs VALUES (?,?,?)",
+                                      [(turn_id, "delivery", correlation), (turn_id, "input_hash", digest)])
 
     def finish(self, turn_id: str, status: str) -> None:
         with self._lock, self._sql:
@@ -203,9 +209,10 @@ class TerminalSessionStore:
                 "SELECT * FROM turns WHERE session_id=? ORDER BY created_at, rowid", (session_id,),
             )]
 
-    def latest_for_pid(self, pid: str) -> Turn | None:
+    def latest_for_pid(self, pid: str, *, skip_not_started: bool = False) -> Turn | None:
+        eligible = "AND status != 'not_started'" if skip_not_started else ""
         with self._lock:
-            row = self._sql.execute("SELECT * FROM turns WHERE pid=? ORDER BY created_at DESC LIMIT 1",
+            row = self._sql.execute(f"SELECT * FROM turns WHERE pid=? {eligible} ORDER BY created_at DESC LIMIT 1",
                                     (pid,)).fetchone()
             return Turn(*row) if row else None
 
@@ -238,11 +245,12 @@ class TerminalSessionStore:
             ).fetchone()
             return Turn(*row) if row else None
 
-    def boundary_turn(self, session_id: str, *, latest: bool) -> Turn | None:
+    def boundary_turn(self, session_id: str, *, latest: bool, skip_not_started: bool = False) -> Turn | None:
         order = "DESC" if latest else "ASC"
+        admitted = "AND status != 'not_started'" if skip_not_started else ""
         with self._lock:
             row = self._sql.execute(
-                f"SELECT * FROM turns WHERE session_id=? ORDER BY created_at {order}, id {order} LIMIT 1",
+                f"SELECT * FROM turns WHERE session_id=? {admitted} ORDER BY created_at {order}, id {order} LIMIT 1",
                 (session_id,),
             ).fetchone()
         return Turn(*row) if row else None

@@ -7,12 +7,14 @@ from hashlib import sha256
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from agent_libos import Runtime
 from agent_libos.api import cli
 from agent_libos.config import DEFAULT_CONFIG
 from agent_libos.llm.client import LLMCompletion
-from agent_libos.llm.interactive import waiting_for_input
-from agent_libos.models import ProcessStatus
+from agent_libos.llm.interactive import ATTACHED_MODE, CODING_COMPLETION_CONTRACT, ONE_SHOT_MODE, waiting_for_input
+from agent_libos.models import EventType, ProcessStatus
 from agent_libos.skills.builtin_catalog import get_builtin_skill_catalog
 from agent_libos.substrate import LocalResourceProviderSubstrate
 from tests.providers.test_tui_workbench import _until, _workbench
@@ -27,7 +29,8 @@ class ReplyAndWait:
 
     def complete_action(self, messages, tools):
         self.prompts.append("\n".join(str(m.get("content")) for m in messages))
-        assert "Host interactive completion contract" in messages[0]["content"]
+        assert messages[0]["role"] == "system" and CODING_COMPLETION_CONTRACT in messages[0]["content"]
+        assert any(m["content"].endswith(ATTACHED_MODE) for m in messages if m["role"] == "user")
         if self.should_wait:
             name = "receive_process_messages"
             args = {"sender": "human:" + self.human, "channel": self.channel, "block": True, "ack": True}
@@ -117,10 +120,53 @@ def test_reopen_recovers_waiting_pid_then_uses_selected_model_and_attachment(tmp
         assert len(rt.store.list_audit(actor="tui.host", action="tui.model.select")) == 1
 
 
+def test_native_replay_rejects_profile_change_before_followup_admission(tmp_path, monkeypatch):
+    from agent_libos.api.tui.errors import WorkbenchInputError
+    from tests.providers import test_tui_workbench
+    from tests.runtime.test_responses_replay_executor import CONFIG, ReplayClient, completion
+
+    class NativeReplyAndWait(ReplayClient):
+        async def acomplete_action(self, messages, tools, **kwargs):
+            call = script.complete_action(messages, tools).tool_calls[0]
+            self.completions.append(completion(len(self.inputs) + 1, name=call["name"],
+                                               arguments=json.loads(call["arguments"])))
+            return await super().acomplete_action(messages, tools, **kwargs)
+
+    monkeypatch.setattr(test_tui_workbench, "DEFAULT_CONFIG", CONFIG)
+    project, state = tmp_path / "src", tmp_path / "host"
+    project.mkdir()
+    state.mkdir(mode=0o700)
+    script = ReplyAndWait()
+    with _workbench(project, state) as (bench, rt):
+        rt.llm.client = client = NativeReplyAndWait([])
+        bench.set_trust(True)
+        first = bench.submit("Report readiness.", request_id="first")
+        _until(bench, lambda s: not s["busy"] and s["status"] == "awaiting_input")
+        pid = bench.history.get_turn(first).pid
+        previous = rt.process.get(pid)
+        head = rt.store.get_llm_replay_head(pid)
+        assert head is not None
+        profile = previous.llm_profile_id
+        rt.llms.register_profile("other", rt.llms.profile(profile))
+        bench.select_model("other")
+        with pytest.raises(WorkbenchInputError, match="/restart"):
+            bench.submit("Continue.", request_id="second")
+        assert rt.process.get(pid) == previous
+        assert rt.store.get_llm_replay_head(pid) == head
+        assert [turn.id for turn in bench.history.turns(bench.history.active_session().id)] == [first]
+        assert not rt.store.list_audit(actor="tui.host", action="tui.model.select")
+        bench.select_model(profile)
+        calls = len(client.inputs)
+        second = bench.submit("Continue.", request_id="second")
+        _until(bench, lambda s: not s["busy"] and s["status"] == "awaiting_input")
+        assert bench.history.get_turn(second).pid == pid and len(client.inputs) > calls
+
+
 def test_interactive_cli_continues_in_same_pid_and_detaches_idle(tmp_path, monkeypatch):
     human, channel = "reviewer", "desk"
     config = replace(DEFAULT_CONFIG, llm=replace(DEFAULT_CONFIG.llm, prompt_layout="cache_optimized_v2"))
     with closing(Runtime.open("local", substrate=LocalResourceProviderSubstrate(tmp_path), config=config)) as rt:
+        background = rt.process.spawn(goal="unrelated work")
         p = rt.process.spawn(image=config.runtime.coding_image_id, goal="report then wait",
                              capabilities=[{"resource": f"human:{human}", "rights": ["write"]}])
         model = ReplyAndWait(human, channel)
@@ -150,6 +196,9 @@ def test_interactive_cli_continues_in_same_pid_and_detaches_idle(tmp_path, monke
         assert [t["status"] for t in result["turns"]] == ["awaiting_input", "awaiting_input"]
         assert any("接着做第二轮" in prompt for prompt in model.prompts)
         assert waiting_for_input(rt.process.get(p), human, channel)
+        assert rt.process.get(background).status == ProcessStatus.RUNNABLE
+        assert rt.process.get(background).resource_usage.llm_calls == 0
+        assert not rt.store.list_audit(actor=p, action="process.list_children")
         assert len(rt.human.requests.list(pid=p, human=human, status="delivered")) == 2
 
 
@@ -161,14 +210,210 @@ def test_cli_restart_recompiles_launch_ceiling_without_spent_or_revoked_grants(t
                           {"resource": "human:revoked", "rights": ["write"]}])
         revoked = next(c for c in rt.capability.capabilities_for(pid) if c.resource == "human:revoked")
         rt.capability.revoke(revoked.cap_id, revoked_by="host", require_authority=False)
+        child = rt.process.spawn_child(pid, "delegated work")
+        grandchild = rt.process.spawn_child(child, "nested work")
+        foreign = rt.process.spawn(goal="unrelated job")
         rt.process.cancel(pid, "stopped")
         state = {"pid": pid}
         cli._handle_interactive_line(rt, "/restart new task", state, "owner", "human", [])
         successor = state["pid"]
         assert successor != pid and rt.process.get(successor).status == ProcessStatus.RUNNABLE
+        assert rt.process.get(foreign).status == ProcessStatus.RUNNABLE
+        assert all(rt.process.get(old).status == ProcessStatus.KILLED for old in (child, grandchild))
         manifest = rt.authority_manifests.get_for_process(successor)
         assert manifest.metadata["previous_pid"] == pid
         assert [s["resource"] for s in manifest.authorized_capabilities] == ["human:owner"]
+
+
+def test_cli_preserves_finite_read_budget_for_the_selected_process(tmp_path):
+    from agent_libos.api.cli_coding_turns import CliCodingTurns
+
+    (tmp_path / "ordinary.txt").write_text("ordinary contents")
+    with closing(Runtime.open("local", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="read the file",
+                               resource_budget={"max_external_read_bytes": 1024},
+                               capabilities=[{"resource": "human:owner", "rights": ["write"]},
+                                             {"resource": rt.filesystem.workspace_resource(), "rights": ["read"]},
+                                             {"resource": rt.git.repository_resource, "rights": ["read", "diff"]}])
+        with closing(CliCodingTurns(rt, ":memory:", "owner", "human")) as journal:
+            journal.observe(pid)
+            assert "finite external read budget" in journal.review(pid, "")
+            assert rt.process.get(pid).resource_usage.external_read_bytes == 0
+            assert rt.filesystem.read_bytes(pid, "ordinary.txt", max_bytes=64).content == b"ordinary contents"
+
+
+def test_cli_restart_rolls_back_unpublished_successor_if_old_tree_cannot_stop(tmp_path, monkeypatch):
+    from agent_libos.api.interactive_coding import restart_coding
+    from agent_libos.models.exceptions import ProcessError, ProcessMessageWaitRequired
+
+    with closing(Runtime.open("local", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="original")
+        child = rt.process.spawn_child(pid, "delegated work")
+        with pytest.raises(ProcessMessageWaitRequired):
+            rt.messages.receive(pid, block=True, sender="human:owner", channel="human")
+        cancel = rt.process.cancel
+
+        def stop(target, reason):
+            if target == child:
+                successor, = [p for p in rt.process.list() if p.pid not in {pid, child}]
+                assert successor.status == ProcessStatus.CREATED
+                assert successor.pid not in rt.scheduler.runnable_pids()
+                raise ProcessError("process is busy")
+            cancel(target, reason)
+
+        monkeypatch.setattr(rt.process, "cancel", stop)
+        with pytest.raises(ProcessError, match="busy"):
+            restart_coding(rt, pid, "next", "owner", "human")
+        assert {p.pid for p in rt.process.list()} == {pid, child}
+        assert waiting_for_input(rt.process.get(pid), "owner", "human")
+
+
+def test_cli_restart_preparation_failure_preserves_old_tree(tmp_path):
+    from agent_libos.api.interactive_coding import restart_coding
+    from agent_libos.models.exceptions import ProcessError, ProcessMessageWaitRequired
+
+    with closing(Runtime.open(":memory:", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="original")
+        child = rt.process.spawn_child(pid, "delegated work")
+        with pytest.raises(ProcessMessageWaitRequired):
+            rt.messages.receive(pid, block=True, sender="human:owner", channel="human")
+
+        def reject_image(successor, image):
+            assert rt.process.get(successor).status == ProcessStatus.CREATED
+            raise ProcessError("image configuration unavailable")
+
+        rt.process.add_after_spawn_hook(reject_image)
+        with pytest.raises(ProcessError, match="image configuration unavailable"):
+            restart_coding(rt, pid, "next", "owner", "human")
+        assert {p.pid for p in rt.process.list()} == {pid, child}
+        assert waiting_for_input(rt.process.get(pid), "owner", "human")
+        assert rt.process.get(child).status == ProcessStatus.RUNNABLE
+
+
+def test_cli_restart_retries_failed_terminal_cleanup_for_child(tmp_path, monkeypatch):
+    from agent_libos.api.interactive_coding import restart_coding
+    from agent_libos.models.exceptions import ProcessMessageWaitRequired, ProcessTerminalCleanupRequired
+
+    with closing(Runtime.open(":memory:", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="original")
+        child = rt.process.spawn_child(pid, "delegated work")
+        with pytest.raises(ProcessMessageWaitRequired):
+            rt.messages.receive(pid, block=True, sender="human:owner", channel="human")
+        finalize = rt.process._finalize_terminal_process
+
+        def fail_child_cleanup(process, **kwargs):
+            if process.pid == child:
+                raise RuntimeError("child finalizer temporarily unavailable")
+            return finalize(process, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rt.process, "_finalize_terminal_process", fail_child_cleanup)
+            with pytest.raises(ProcessTerminalCleanupRequired):
+                restart_coding(rt, pid, "next", "owner", "human")
+        assert rt.process.get(child).status == ProcessStatus.KILLED
+        assert rt.process.terminal_cleanup_state(child)["state"] == "failed"
+
+        successor = restart_coding(rt, pid, "next", "owner", "human")
+        assert rt.process.terminal_cleanup_state(child)["state"] == "completed"
+        assert rt.process.get(pid).status == ProcessStatus.KILLED
+        assert rt.process.get(successor).status == ProcessStatus.RUNNABLE
+
+
+def test_interactive_cli_can_retry_restart_after_root_cleanup_failure(tmp_path, monkeypatch, capsys):
+    from agent_libos.models.exceptions import ProcessMessageWaitRequired
+
+    with closing(Runtime.open(":memory:", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="original")
+        with pytest.raises(ProcessMessageWaitRequired):
+            rt.messages.receive(pid, block=True, sender="human:owner", channel="human")
+        finalize = rt.process._finalize_terminal_process
+
+        def fail_root_cleanup(process, **kwargs):
+            if process.pid == pid:
+                raise RuntimeError("private finalizer detail")
+            return finalize(process, **kwargs)
+
+        monkeypatch.setattr(rt.process, "_finalize_terminal_process", fail_root_cleanup)
+
+        def start_input(loop, queue, stop):
+            queue.put_nowait("/restart replacement task")
+
+            async def retry_when_prompted():
+                assert rt.process.get(pid).status == ProcessStatus.KILLED
+                assert rt.process.terminal_cleanup_state(pid)["state"] == "failed"
+                assert [p.pid for p in rt.process.list()] == [pid]
+                message = capsys.readouterr().err
+                assert "Retry /restart <new task>" in message
+                assert "private finalizer detail" not in message
+                monkeypatch.setattr(rt.process, "_finalize_terminal_process", finalize)
+                queue.put_nowait("/exit")
+                return "/restart replacement task"
+
+            monkeypatch.setattr(queue, "get", retry_when_prompted)
+
+        monkeypatch.setattr(cli, "_start_interactive_input_thread", start_input)
+        result = asyncio.run(cli._run_interactive_command(
+            rt, SimpleNamespace(pid=pid, max_quanta=1, human="owner", message_channel="human"),
+        ))
+        successor = result["target_pid"]
+        assert successor != pid
+        assert {p.pid for p in rt.process.list()} == {pid, successor}
+        assert rt.process.get(successor).status == ProcessStatus.RUNNABLE
+        assert rt.process.terminal_cleanup_state(pid)["state"] == "completed"
+        assert rt.authority_manifests.get_for_process(successor).metadata["previous_pid"] == pid
+
+
+@pytest.mark.parametrize("close_journal", [True, False])
+def test_cli_goal_history_expires_on_close_or_runtime_reopen(tmp_path, close_journal):
+    from agent_libos.api.cli_coding_turns import CliCodingTurns
+    from agent_libos.models import ObjectLifecycleState, ObjectOwnerKind
+
+    project = tmp_path / "workspace"
+    project.mkdir()
+    substrate = LocalResourceProviderSubstrate(project)
+    db = tmp_path / "host.sqlite"
+    with closing(Runtime.open(db, substrate=substrate)) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="original launch input")
+        journal = CliCodingTurns(rt, ":memory:", "owner", "human")
+        journal.observe(pid)
+        owner = journal._goal_owner
+        oid, = rt.store.list_object_oids_owned_by(ObjectOwnerKind.RUNTIME, owner)
+        rt.process.cancel(pid, "stopped")
+        if close_journal:
+            journal.close()
+            assert rt.store.get_object(oid) is None
+        else:
+            # Model loss of the attachment before its goal-owner cleanup.
+            journal.feedback.close()
+            journal.history.close()
+    with closing(Runtime.open(db, substrate=substrate)) as reopened:
+        assert not reopened.store.list_object_oids_owned_by(ObjectOwnerKind.RUNTIME, owner)
+        assert reopened.store.get_object(oid) is None
+        state = reopened.store.get_persisted_object_state(oid)
+        assert state.lifecycle_state == ObjectLifecycleState.RELEASED and not state.payload_present
+
+
+@pytest.mark.parametrize("effect", ["deny", "ask"])
+def test_cli_restart_preserves_restrictions_when_compiling_fresh_authority(tmp_path, effect):
+    with closing(Runtime.open("local", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        workspace = rt.filesystem.workspace_resource()
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="initial",
+                               capabilities=[{"resource": workspace, "rights": ["read"]}])
+        rt.capability.issue_trusted(pid, rt.filesystem.resource_for("restricted.txt"), ["read"],
+                                    issued_by="test.host", effect=effect)
+        rt.process.cancel(pid, "stopped")
+        state = {"pid": pid}
+        cli._handle_interactive_line(rt, "/restart new task", state, "owner", "human", [])
+        successor = state["pid"]
+        manifest = rt.authority_manifests.get_for_process(successor)
+        assert manifest.metadata["previous_pid"] == pid
+        assert manifest.authorized_capabilities == []
+        assert not rt.capability.check(successor, workspace, "read")
+        binding, = rt.store.list_audit(actor="cli.interactive", action="authority_manifest.bind",
+                                       target=f"process:{successor}")
+        assert binding.decision["manifest_hash"] == manifest.manifest_hash
+        assert binding.decision["authorized_capabilities"] == 0
+        assert any(event.type == EventType.PROCESS_CREATED for event in rt.events.list(target=successor))
 
 
 def test_cli_stop_and_restart_freeze_edit_and_command_receipts(tmp_path, monkeypatch):
@@ -213,6 +458,8 @@ def test_cli_stop_and_restart_freeze_edit_and_command_receipts(tmp_path, monkeyp
         successor = state["pid"]
         assert successor != pid
         journal.observe(successor)
+        context = [rt.memory.get_object(successor, h).payload for h in rt.process.get(successor).memory_view.roots]
+        assert any(isinstance(payload, dict) and payload.get("content") == "Edit and check" for payload in context)
         first, second = journal.summaries()
         assert (first["pid"], first["status"], second["pid"]) == (pid, "killed", successor)
         assert len(first["coding_steps"]) == 2
@@ -249,7 +496,18 @@ def test_cli_reviews_original_per_turn_patch_after_reattaching(tmp_path, monkeyp
             archive.observe(pid)
             for number in (1, 2):
                 if number == 2:
+                    from agent_libos.models.exceptions import ValidationError
+
+                    with pytest.raises(ValidationError):
+                        archive.send(pid, "x" * (rt.config.tools.message_body_max_chars + 1))
+                    assert [item["status"] for item in archive.summaries()] == ["awaiting_input"]
                     m = archive.send(pid, "second", human="owner", channel="human")
+                    # Restore the index state from before receipt confirmation;
+                    # the durable mailbox already contains the accepted input.
+                    current = archive.history.latest_for_pid(pid)
+                    archive.history.finish(current.id, "unknown")
+                    assert archive.observe(pid).status == "running"
+                    assert [row.message_id for row in rt.messages.list(pid, correlation_id=m.correlation_id)] == [m.message_id]
                     rt.messages.ack(pid, [m.message_id])
                 rt.filesystem.write_text(pid, f"file{number}.txt", f"version {number}\n")
                 rt.human.output(pid, f"Completed {number}. What next?")
@@ -266,10 +524,14 @@ def test_cli_reviews_original_per_turn_patch_after_reattaching(tmp_path, monkeyp
         from agent_libos.llm.interactive import interactive_coding
         fresh = restart_coding(rt, pid, "Recall the last response.", "owner", "human")
         archive.observe(fresh)
+        context = [rt.memory.get_object(fresh, handle).payload for handle in rt.process.get(fresh).memory_view.roots]
+        assert any(isinstance(payload, dict) and payload.get("content") == "two files" for payload in context)
         rt.llm.client = model = ReplyAndWait(channel="human")
         with interactive_coding(rt.process.get(fresh), rt.config.runtime.coding_image_id, "owner", "human"):
             rt.run_until_idle(pids=[fresh], max_quanta=12)
+        assert model.prompts
         assert any("Completed 2. What next?" in text for text in model.prompts)
+        assert any("two files" in text for text in model.prompts)
         assert [t["pid"] for t in archive.summaries()] == [pid, pid, fresh]
 
 
@@ -363,3 +625,7 @@ def test_one_shot_coding_reaches_review_and_exit_without_interactive_prompt(tmp_
         assert rt.process.get(pid).status == ProcessStatus.EXITED
         assert (tmp_path / "result.txt").read_text() == "single task\n"
         assert all("Host interactive completion contract" not in p for p in model.prompts)
+        for prompt in model.prompts:
+            system, snapshot = json.loads(prompt)
+            assert system["role"] == "system" and CODING_COMPLETION_CONTRACT in system["content"]
+            assert snapshot["role"] == "user" and snapshot["content"].endswith(ONE_SHOT_MODE)

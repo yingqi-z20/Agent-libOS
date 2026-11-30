@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping, TYPE_CHECKING
 
 from agent_libos.config import DEFAULT_CONFIG, AgentLibOSConfig
+from agent_libos.config.defaults import is_coding_image
 from agent_libos.skills import get_builtin_skill_catalog
 from agent_libos.models.exceptions import (
     CapabilityDenied,
@@ -31,7 +32,9 @@ from agent_libos.llm.client import (
     LLMTransientError,
     llm_error_internal_observation,
 )
-from agent_libos.llm.interactive import conversation_for
+from agent_libos.llm.interactive import (
+    ATTACHED_MODE, CODING_COMPLETION_CONTRACT, ONE_SHOT_MODE, coding_root, conversation_for,
+)
 from agent_libos.llm.action_parser import parse_json_action
 from agent_libos.llm.context_memory import (
     LLM_CONTEXT_MAINTENANCE_RESOURCE,
@@ -904,6 +907,7 @@ class LLMProcessExecutor:
                 flow_context=state.flow_context,
                 run_id=getattr(state.process, "task_run_id", None),
                 provider=self._provider_tools_provider(state.client),
+                allow_legacy_coding_prefix=coding_root(state.process, self.config.runtime.coding_image_id),
             )
             state.responses_items = state.replay_request.response_items
             state.flow_context = state.replay_request.flow_context
@@ -2078,14 +2082,12 @@ class LLMProcessExecutor:
             reopen_digest=reopen_digest,
         )
         system_prompt = build_system_prompt(image)
-        if conversation := conversation_for(pid):
-            system_prompt += (
-                "\n\nHost interactive completion contract: finish each user turn by reporting the result "
-                "and asking what to do next via human_output, then block in receive_process_messages "
-                "using the Host input filters below. The image's terminal review and exit sequence "
-                "applies only when the human explicitly asks to end the session."
-            )
-            user_prompt += "\n\n" + conversation.instruction()
+        if coding_root(process, self.config.runtime.coding_image_id):
+            system_prompt += "\n\n" + CODING_COMPLETION_CONTRACT
+            conversation = conversation_for(pid)
+            if conversation is not None:
+                user_prompt += "\n\n" + conversation.instruction()
+            user_prompt += "\n\n" + (ATTACHED_MODE if conversation else ONE_SHOT_MODE)
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         user_message: dict[str, Any] = {
             "role": "user",
@@ -2687,7 +2689,7 @@ class LLMProcessExecutor:
         )
 
     def _prepare_project_memory_view(self, pid: str, process: Any) -> Any:
-        if process.image_id == self.config.runtime.coding_image_id and self._load_project_guidance:
+        if is_coding_image(process.image_id, self.config.runtime.coding_image_id) and self._load_project_guidance:
             if self._load_project_guidance(pid):
                 process = self._process.get(pid)
         return self._ensure_process_memory_view(pid, process)

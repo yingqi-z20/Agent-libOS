@@ -4,6 +4,7 @@ from dataclasses import replace
 from hashlib import sha256
 
 from agent_libos.config import AgentLibOSConfig
+from agent_libos.config.defaults import CURRENT_CODING_IMAGE_ID
 from agent_libos.models import AgentImage, PROMPT_MODE_LIBOS_DEFAULT
 from agent_libos.tools.builtin.git import GIT_TOOL_NAMES
 
@@ -139,12 +140,13 @@ def is_previous_coding_image(previous: AgentImage, current: AgentImage) -> bool:
                                default_tools=[tool for tool in current.default_tools if tool not in added])
 
 
-def build_coding_agent_image(config: AgentLibOSConfig) -> AgentImage:
+def build_coding_agent_image(config: AgentLibOSConfig, *, image_id: str | None = None) -> AgentImage:
     runtime_defaults = config.runtime
+    selected_id = image_id or runtime_defaults.coding_image_id
     return AgentImage(
-        image_id=runtime_defaults.coding_image_id,
+        image_id=selected_id,
         name="coding-agent",
-        version="v0",
+        version="v1" if selected_id == CURRENT_CODING_IMAGE_ID else "v0",
         system_prompt=CODING_AGENT_PROMPT,
         prompt_mode=PROMPT_MODE_LIBOS_DEFAULT,
         default_skills=[],

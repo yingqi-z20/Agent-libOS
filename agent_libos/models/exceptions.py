@@ -206,6 +206,10 @@ class ValidationError(LibOSError):
     pass
 
 
+class FileReadLimitExceeded(ValidationError):
+    """A complete file snapshot cannot fit within the requested byte limit."""
+
+
 class TaskRunCompletionContractError(ValidationError):
     """A Durable TaskRun completion contract failed local integrity checks.
 

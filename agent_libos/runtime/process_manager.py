@@ -293,6 +293,7 @@ class ProcessManager:
         _task_run_epoch: int | None = None,
         _task_run_role: str | None = "root",
         _task_run_commit: Callable[[str, str, str, str], None] | None = None,
+        _before_publish: Callable[[], None] | None = None,
     ) -> str:
         if (_claim_owner_id is None) != (_execution_token_out is None):
             raise ValidationError(
@@ -380,6 +381,10 @@ class ProcessManager:
             )
             self._run_after_spawn_hooks(pid, selected_image, publication_id)
             self._publication_phase(publication_id, "image_configured")
+            # Host handoffs can retire a predecessor while this launch is still
+            # compensatable and ineligible for scheduler claims.
+            if _before_publish is not None:
+                _before_publish()
             with self.store.transaction():
                 process = self._get(pid)
                 process = self.transitions.transition(

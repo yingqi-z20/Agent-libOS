@@ -3022,6 +3022,9 @@ def test_log_and_blame_aggregate_every_returned_commit_carrier(
             range_context = runtime.data_flow.current_context()
         assert "ancestor classified line" in ranged.patch
         assert range_context.labels.sensitivity.value == "secret"
+        with runtime.data_flow.activate(DataFlowContext()):
+            assert runtime.git.changed_commit_paths(reader, base_oid, descendant_oid) == ranged.changed_paths
+            assert runtime.data_flow.current_context().labels.sensitivity.value == "secret"
 
         with runtime.data_flow.activate(DataFlowContext()):
             blamed = runtime.git.blame(

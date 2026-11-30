@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -169,6 +170,39 @@ def test_rejects_state_under_project_before_writing(tmp_path: Path) -> None:
     assert not state.exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX permissions")
+def test_default_directory_tightens_owned_components_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, work = tmp_path / "home", tmp_path / "repo"
+    work.mkdir()
+    root = home / ".agent-libos"
+    state = root / "tui"
+    state.mkdir(parents=True)
+    root.chmod(0o755)
+    state.chmod(0o755)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+
+    with pytest.raises(ValidationError, match="owner-only"):
+        project_runtime_path(work, state_dir=state)
+    assert stat.S_IMODE(state.stat().st_mode) == 0o755
+    assert project_runtime_path(work).parent == state
+    assert stat.S_IMODE(root.stat().st_mode) == stat.S_IMODE(state.stat().st_mode) == 0o700
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX links")
+def test_default_directory_rejects_link_without_tightening_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, work, target = tmp_path / "home", tmp_path / "repo", tmp_path / "target"
+    home.mkdir()
+    work.mkdir()
+    target.mkdir()
+    target.chmod(0o755)
+    (home / ".agent-libos").symlink_to(target, target_is_directory=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    with pytest.raises(ValidationError, match="symlink"):
+        project_runtime_path(work)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+    assert list(target.iterdir()) == []
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX links")
 def test_rejects_linked_state_sidecar_without_touching_target(tmp_path: Path) -> None:
     work = tmp_path / "repo"
@@ -280,8 +314,9 @@ def test_poll_visits_only_visible_page_and_session_titles_are_on_demand(
     from agent_libos.api.tui.controller import Workbench
     from agent_libos.substrate import LocalResourceProviderSubstrate
 
-    runtime = Runtime.open("local", substrate=LocalResourceProviderSubstrate(tmp_path))
-    history = History(tmp_path, "local")
+    config = replace(DEFAULT_CONFIG, gui=replace(DEFAULT_CONFIG.gui, tui_history_page_size=7))
+    runtime = Runtime.open("local", substrate=LocalResourceProviderSubstrate(tmp_path), config=config)
+    history = History(tmp_path, "local", config=config)
     bench = Workbench(runtime, history)
     try:
         bench.set_trust(True)
@@ -296,6 +331,7 @@ def test_poll_visits_only_visible_page_and_session_titles_are_on_demand(
         monkeypatch.setattr(history, "turns", lambda _: pytest.fail("unbounded transcript read"))
         recent = bench.snapshot()
         assert recent["has_older"] and not recent["has_newer"]
+        assert len(recent["turns"]) == 7
         assert recent["turns"][-1]["id"] == "11"
         bench.page_history("older")
         older = bench.snapshot()

@@ -1,8 +1,9 @@
 """Exercise turn admission and recovery without a network model or scheduler race."""
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -12,8 +13,10 @@ from agent_libos.api.tui.controller import Workbench
 from agent_libos.api.tui.errors import SubmissionNotStarted, WorkbenchInputError
 from agent_libos.api.tui.history import History
 from agent_libos.config import DEFAULT_CONFIG
-from agent_libos.models import ProcessStatus
+from agent_libos.models import ProcessSignal, ProcessStatus
+from agent_libos.models.exceptions import ProcessError, ProcessMessageWaitRequired, ProcessWaitRequired
 from agent_libos.substrate import LocalResourceProviderSubstrate
+from tests.providers.test_tui_workbench import _workbench
 
 
 @contextmanager
@@ -204,6 +207,258 @@ def test_confirmed_unstarted_turn_preserves_its_receipt_across_reopen(
             result = bench.submit(draft, request_id="another-try")
             assert bench.submit(draft, request_id="another-try") == result
             assert scheduled == [result]
+
+
+@pytest.mark.parametrize("old_root_terminal", [False, True])
+def test_refused_follow_up_keeps_the_parked_pid_and_restart_stops_its_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old_root_terminal: bool,
+) -> None:
+    with _runtime(tmp_path) as (rt, history), closing(Workbench(rt, history)) as bench:
+        monkeypatch.setattr(bench, "_schedule", lambda _key: None)
+        bench.set_trust(True)
+        first = bench.submit("original request")
+        pid = history.get_turn(first).pid
+        rt.human.output(pid, "Finished the first request. What next?")
+        with pytest.raises(ProcessMessageWaitRequired):
+            rt.messages.receive(pid, block=True, channel="tui", sender="human:owner")
+        bench._finish_turn(history.get_turn(first))
+        assert bench.snapshot()["status"] == "awaiting_input"
+        original = rt.process.get(pid)
+        profile = rt.llms.profile(original.llm_profile_id)
+        rt.llms.register_profile("second", replace(profile, model="second"))
+        bench.select_model("second")
+
+        def refuse_attachment(*_args):
+            raise WorkbenchInputError("Attachment unavailable")
+
+        with monkeypatch.context() as refusal:
+            refusal.setattr(bench, "_attach", refuse_attachment)
+            with pytest.raises(SubmissionNotStarted):
+                bench.submit("Review another file")
+        current = rt.process.get(pid)
+        assert (current.status, current.state_generation, current.llm_profile_id) == (
+            original.status, original.state_generation, original.llm_profile_id
+        )
+        assert not rt.store.list_audit(actor="tui.host", action="tui.model.select")
+        follow = bench.submit("Continue")
+        assert history.get_turn(follow).pid == pid
+        child = rt.process.spawn_child(pid, "delegated work")
+        grandchild = rt.process.spawn_child(child, "nested work")
+        foreign = rt.process.spawn(goal="independent work")
+        pending = rt.messages.receive(pid, channel="tui", sender="human:owner")
+        rt.messages.ack(pid, [m.message_id for m in pending])
+        rt.human.output(pid, "Ready for new instructions")
+        with pytest.raises(ProcessMessageWaitRequired):
+            rt.messages.receive(pid, block=True, channel="tui", sender="human:owner")
+        bench._finish_turn(history.get_turn(follow))
+        assert bench.snapshot()["status"] == "awaiting_input"
+        if old_root_terminal:
+            rt.process.cancel(pid, "Host stopped the previous root")
+        original_cancel = rt.process.cancel
+        published = []
+
+        def cancel_with_pending_launch(target: str, reason: str) -> None:
+            if target == grandchild and not published:
+                published.append(rt.process.spawn_child(grandchild, "already scheduled work"))
+            original_cancel(target, reason)
+
+        monkeypatch.setattr(rt.process, "cancel", cancel_with_pending_launch)
+        restarted = bench.submit("/restart Fresh task")
+        assert published
+        assert all(rt.process.get(old).status == ProcessStatus.KILLED for old in (pid, child, grandchild, *published))
+        assert all(rt.process.get(runnable).status == ProcessStatus.RUNNABLE
+                   for runnable in (foreign, history.get_turn(restarted).pid))
+
+
+def test_reopen_advances_admitted_turn_with_runnable_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scheduled = []
+    monkeypatch.setattr(Workbench, "_schedule", lambda _bench, key: scheduled.append(key))
+    with _runtime(tmp_path) as (rt, history):
+        with closing(Workbench(rt, history)) as bench:
+            bench.set_trust(True)
+            turn_id = bench.submit("Wait for an assistant")
+            pid = history.get_turn(turn_id).pid
+            child = rt.process.spawn_child(pid, "continue this child")
+            with pytest.raises(ProcessWaitRequired):
+                rt.process.wait(pid, child)
+        scheduled.clear()
+        with closing(Workbench(rt, history)):
+            assert scheduled == [turn_id]
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=["cleanup-error", "reopen"])
+def test_restart_retries_the_original_tree_before_releasing_a_successor(tmp_path, monkeypatch, interrupted):
+    scheduled = []
+    monkeypatch.setattr(Workbench, "_schedule", lambda _bench, key: scheduled.append(key))
+    project, state = tmp_path / "project", tmp_path / "host"
+    project.mkdir()
+    state.mkdir(mode=0o700)
+    open_workbench = partial(_workbench, project, state)
+    with open_workbench() as (bench, rt):
+        history = bench.history
+        bench.set_trust(True)
+        first = bench.submit("first task")
+        pid = history.get_turn(first).pid
+        child = rt.process.spawn_child(pid, "pending child")
+        rt.process.cancel(pid, "Host stopped the original root")
+        bench._finish_turn(history.get_turn(first))
+        cancel = rt.process.cancel
+
+        def interrupt_retirement(target, reason):
+            if target == child:
+                candidate = history.boundary_turn(history.active_session().id, latest=True)
+                assert candidate.kind == "restart"
+                assert rt.process.get(candidate.pid).status == ProcessStatus.PAUSED
+                assert candidate.pid not in rt.scheduler.runnable_pids()
+                assert rt.run_process_once(candidate.pid)["skipped"]
+                if interrupted:
+                    raise KeyboardInterrupt
+                raise ProcessError("child temporarily busy")
+            cancel(target, reason)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(rt.process, "cancel", interrupt_retirement)
+            with pytest.raises(KeyboardInterrupt if interrupted else SubmissionNotStarted):
+                bench.submit("/restart next task", request_id="attempt")
+        failed = history.boundary_turn(history.active_session().id, latest=True)
+        assert failed.id not in scheduled
+        assert rt.process.get(child).status == ProcessStatus.RUNNABLE
+
+    with open_workbench() as (bench, rt):
+        history = bench.history
+        assert history.get_turn(failed.id).status == "not_started"
+        assert rt.process.get(failed.pid).status == ProcessStatus.KILLED
+        with pytest.raises(SubmissionNotStarted):
+            bench.submit("/restart next task", request_id="attempt")
+        fresh = bench.submit("/restart next task", request_id="retry")
+        assert bench.submit("/restart next task", request_id="retry") == fresh
+        assert rt.process.get(child).status == ProcessStatus.KILLED
+        assert rt.process.terminal_cleanup_state(child)["state"] == "completed"
+        assert history.get_turn(fresh).pid in rt.scheduler.runnable_pids()
+        assert scheduled == [first, fresh]
+
+
+def test_reopen_releases_only_the_admitted_restart_pause(tmp_path, monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(Workbench, "_schedule", lambda _bench, key: scheduled.append(key))
+    project, state = tmp_path / "project", tmp_path / "host"
+    project.mkdir()
+    state.mkdir(mode=0o700)
+    open_workbench = partial(_workbench, project, state)
+    with open_workbench() as (bench, rt):
+        history = bench.history
+        bench.set_trust(True)
+        first = bench.submit("first task")
+        bench.stop()
+        with monkeypatch.context() as fault:
+            def interrupted_resume(*_args, **_kwargs):
+                raise KeyboardInterrupt
+
+            fault.setattr(rt.process, "resume", interrupted_resume)
+            with pytest.raises(KeyboardInterrupt):
+                bench.submit("/restart new task", request_id="retry")
+        candidate = history.boundary_turn(history.active_session().id, latest=True)
+        assert rt.process.get(candidate.pid).status == ProcessStatus.PAUSED
+        assert ("admitted", candidate.id) in history.refs(candidate.id)
+
+    with open_workbench() as (bench, rt):
+        assert rt.process.get(candidate.pid).status == ProcessStatus.RUNNABLE
+        assert bench.submit("/restart new task", request_id="retry") == candidate.id
+        assert scheduled == [first, candidate.id]
+        rt.process.pause(candidate.pid, "Host paused for another reason")
+    with open_workbench() as (bench, rt):
+        assert rt.process.get(candidate.pid).status == ProcessStatus.PAUSED
+        assert scheduled == [first, candidate.id]
+
+
+@pytest.mark.parametrize("fault_phase", ["resume", "schedule"])
+def test_retry_after_restart_dispatch_error_uses_the_admitted_pid(tmp_path, monkeypatch, fault_phase):
+    with _runtime(tmp_path, retain=False) as (rt, history), closing(Workbench(rt, history)) as bench:
+        bench.set_trust(True)
+        with monkeypatch.context() as first_turn:
+            first_turn.setattr(bench, "_schedule", lambda _key: None)
+            bench.submit("first task")
+            bench.stop()
+        scheduled = []
+        monkeypatch.setattr(bench._worker, "submit", lambda _drive, key: scheduled.append(key))
+        with monkeypatch.context() as fault:
+            def fail_dispatch(*_args, **_kwargs):
+                raise OSError("dispatch interrupted")
+
+            if fault_phase == "resume":
+                resume = rt.process.resume
+
+                def lose_resume_response(*args, **kwargs):
+                    resume(*args, **kwargs)
+                    fail_dispatch()
+
+                fault.setattr(rt.process, "resume", lose_resume_response)
+            else:
+                fault.setattr(bench._worker, "submit", fail_dispatch)
+            with pytest.raises(OSError, match="dispatch interrupted"):
+                bench.submit("/restart new task", request_id="attempt")
+        candidate = history.boundary_turn(history.active_session().id, latest=True)
+        assert candidate.status == "unknown" and rt.process.get(candidate.pid).status == ProcessStatus.RUNNABLE
+        assert bench.submit("/restart new task", request_id="attempt") == candidate.id
+        assert scheduled == [candidate.id]
+        assert bench.submit("/restart new task", request_id="attempt") == candidate.id
+        assert scheduled == [candidate.id]
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_restart_finds_the_claimed_pid_after_staging_and_cancellation_fail(tmp_path, monkeypatch, reopen):
+    scheduled = []
+    monkeypatch.setattr(Workbench, "_schedule", lambda _bench, key: scheduled.append(key))
+    with _runtime(tmp_path) as (rt, history):
+        bench = Workbench(rt, history)
+        try:
+            bench.set_trust(True)
+            first = bench.submit("first task")
+            bench.stop()
+            signal = rt.process.signal
+
+            def fail_staging_signals(pid, selected, *args, **kwargs):
+                if selected in {ProcessSignal.PAUSE, ProcessSignal.CANCEL}:
+                    raise ProcessError("signal unavailable")
+                return signal(pid, selected, *args, **kwargs)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(rt.process, "signal", fail_staging_signals)
+                with pytest.raises(ProcessError, match="signal unavailable"):
+                    bench.submit("/restart next task", request_id="first-attempt")
+            candidate = history.boundary_turn(history.active_session().id, latest=True)
+            assert candidate.status == "unknown" and candidate.pid is None
+            published, = [p for p in rt.process.list() if bench._turn_binding(p.pid) == (candidate.session_id, candidate.id)]
+            assert published.status == ProcessStatus.RUNNING
+            if reopen:
+                bench.close()
+                bench = Workbench(rt, history)
+            with pytest.raises(SubmissionNotStarted):
+                bench.submit("/restart next task", request_id="first-attempt")
+            assert history.get_turn(candidate.id).pid == published.pid
+            assert history.get_turn(candidate.id).status == "not_started"
+            assert rt.process.get(published.pid).status == ProcessStatus.KILLED
+            second = bench.submit("/restart next task", request_id="second-attempt")
+            assert scheduled == [first, second]
+        finally:
+            bench.close()
+
+
+def test_unconfirmed_restart_cannot_retire_another_turn_from_its_index_refs(tmp_path, monkeypatch):
+    monkeypatch.setattr(Workbench, "_schedule", lambda _bench, _turn: None)
+    with _runtime(tmp_path) as (rt, history):
+        with closing(Workbench(rt, history)) as bench:
+            bench.set_trust(True)
+            first = history.get_turn(bench.submit("unrelated active turn"))
+            other = history.start_turn(first.session_id, "unbound-restart", first.profile_id, kind="restart")
+            history.bind_pid(other.id, first.pid)
+            history.add_ref(other.id, "launch_turn", first.id)
+        with closing(Workbench(rt, history)):
+            assert history.get_turn(other.id).status == "unavailable"
+            assert rt.process.get(first.pid).status == ProcessStatus.RUNNABLE
+            assert not rt.store.list_audit(action="process.signal", target=f"process:{first.pid}")
 
 
 def test_switching_sessions_invalidates_previous_approval_card(

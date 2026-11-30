@@ -64,15 +64,16 @@ class TaskRunReplayProjection:
             return False
         return self._file_body(action.get("action"), result.get("payload"), action=action)
 
-    def _file_body(self, tool: Any, payload: Any, *, action: dict[str, Any] | None = None) -> bool:
+    @staticmethod
+    def _file_identity(tool: Any, payload: Any) -> tuple[str, str, str, int] | None:
         if not isinstance(payload, dict) or "content_ref" in payload:
-            return False
+            return None
         if tool == "read_text_file" and payload.get("truncated") is False:
             size = payload.get("bytes_read")
         elif tool == "write_text_file" and isinstance(payload.get("created"), bool):
             size = payload.get("bytes_written")
         else:
-            return False
+            return None
         path = payload.get("path")
         encoding = payload.get("encoding")
         digest = payload.get("content_sha256")
@@ -81,7 +82,14 @@ class TaskRunReplayProjection:
             and isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)
             and type(size) is int and size >= 0
         ):
+            return None
+        return path, encoding, digest, size
+
+    def _file_body(self, tool: Any, payload: Any, *, action: dict[str, Any] | None = None) -> bool:
+        identity = self._file_identity(tool, payload)
+        if identity is None:
             return False
+        _, encoding, digest, _ = identity
         owner = payload
         write_args = action if tool == "write_text_file" else None
         if payload.get("content") is None and write_args is not None:
@@ -92,7 +100,7 @@ class TaskRunReplayProjection:
         content = owner.get("content")
         if not isinstance(content, str) or "content_ref" in owner:
             return False
-        version = (path, encoding, digest, size, content)
+        version = (*identity, content)
         changed = False
         if version in self._bodies:
             del owner["content"]

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 from dataclasses import replace
 import json
 import os
@@ -15,7 +14,7 @@ from agent_libos import Runtime
 from agent_libos.config import DEFAULT_CONFIG
 from agent_libos.models import EventType, ProcessStatus
 from agent_libos.substrate import LocalResourceProviderSubstrate
-from benchmarks.long_horizon_agent.runner import HostOracleRunner, _preflight_host_oracle
+from benchmarks.long_horizon_agent.runner import HostOracleRunner, _host_oracle_succeeded, _preflight_host_oracle
 from benchmarks.prompt_cache_evidence import collect_prompt_cache_call_evidence
 
 GOAL = ("Blank input, including whitespace-only input, is parsed as a list containing an empty field. "
@@ -65,23 +64,75 @@ def prepare(project: Path) -> None:
     (project / SOURCE_PATH).write_bytes((SOURCE_PREFIX + source).encode())
 
 
-def verify(project: Path, receipts: list, before_tests: dict[str, str] | None = None) -> dict[str, bool]:
+_DISCOVER_CASES = """import json, sys, unittest
+sys.path.insert(0, '.')
+def cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from cases(test)
+        else:
+            yield test
+def discover():
+    loader = unittest.TestLoader()
+    tests = list(cases(loader.discover('tests')))
+    by_id = {test.id(): test for test in tests}
+    assert not loader.errors and len(by_id) == len(tests)
+    return by_id
+"""
+
+
+def discover_test_ids(project: Path) -> dict[str, str | None] | None:
+    """Capture each discovered ID and a location-independent fingerprint of its test method."""
+    fingerprint = """import ast, hashlib, inspect, textwrap
+def implementation(test):
+    method = (test._testFunc if isinstance(test, unittest.FunctionTestCase)
+              else getattr(test, getattr(test, '_testMethodName', ''), None))
+    try:
+        source = textwrap.dedent(inspect.getsource(method))
+        definition = ast.parse(source).body[0]
+    except (IndexError, OSError, SyntaxError, TypeError):
+        return None
+    if not isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    definition.name = 'test_method'
+    return hashlib.sha256(ast.dump(definition).encode()).hexdigest()
+print(json.dumps({key: implementation(test) for key, test in discover().items()}))
+"""
+    with HostOracleRunner(project) as oracle:
+        result = oracle.run_isolated_python(_DISCOVER_CASES + fingerprint)
+    if not _host_oracle_succeeded(result):
+        return None
+    try:
+        ids = json.loads(result["stdout"].splitlines()[-1])
+    except (IndexError, ValueError):
+        return None
+    if isinstance(ids, dict) and all(value is None or isinstance(value, str) for value in ids.values()):
+        return ids
+    return None
+
+
+def _new_test_ids(before: dict[str, str | None] | None, after: dict[str, str | None] | None) -> list[str]:
+    if before is None or after is None:
+        return []
+    added = after.keys() - before.keys()
+    removed = {before[key] for key in before.keys() - after.keys()}
+    if not removed:
+        return sorted(added)
+    # A vanished implementation can reappear under a different method, class
+    # or module name. Only credit candidates we can distinguish from it.
+    if None in removed:
+        return []
+    return sorted(key for key in added if after[key] is not None and after[key] not in removed)
+
+
+def verify(project: Path, receipts: list, before_ids: dict[str, str | None] | None) -> dict[str, bool]:
     original = git(project, "show", "HEAD:" + SOURCE_PATH)
     source = project / SOURCE_PATH
     prefix = (SOURCE_PREFIX + original.split("def parse_fields", 1)[0]).encode()
     changed = set(git(project, "diff", "HEAD", "--name-only").splitlines())
     changed.update(git(project, "ls-files", "--others", "--exclude-standard").splitlines())
     test_paths = [p for p in changed if p.startswith("tests/") and p.endswith(".py")]
-    before_tests = {TEST_PATH: TEST_SOURCE} if before_tests is None else before_tests
-    new_tests = []
-    for path in test_paths:
-        try:
-            tree = ast.parse((project / path).read_text(encoding="utf-8"))
-        except (OSError, ValueError, SyntaxError):
-            continue
-        previous = {n.name for n in ast.walk(ast.parse(before_tests.get(path, ""))) if isinstance(n, ast.FunctionDef)}
-        new_tests.extend(n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
-                         and n.name.startswith("test_") and n.name not in previous)
+    new_ids = _new_test_ids(before_ids, discover_test_ids(project))
     probe = """import inspect, sys
 sys.path.insert(0, '.')
 from fieldkit.parser import parse_fields
@@ -92,41 +143,29 @@ print('behavior-ok')
 """
     # Run newly added cases against both versions. A vacuous regression test
     # would also pass with the original defect installed and fails this oracle.
-    regression = """import sys, unittest
-sys.path.insert(0, '.')
-from fieldkit import parser
-def cases(suite):
-    for test in suite:
-        if isinstance(test, unittest.TestSuite):
-            yield from cases(test)
-        else:
-            yield test
-def run():
-    suite = unittest.TestSuite(t for t in cases(unittest.TestLoader().discover('tests'))
-                               if t._testMethodName in NAMES)
-    result = suite.run(unittest.TestResult())
-    return result
-repaired = run()
-assert repaired.testsRun and repaired.wasSuccessful()
+    regression = f"""selected = {new_ids!r}
+by_id = discover()
+suite = unittest.TestSuite(by_id[key] for key in selected)
+result = suite.run(unittest.TestResult())
+assert selected and result.testsRun == len(selected) and not result.skipped
 """
-    # A test module can bind the function at import time. Reload discovery in
-    # a fresh interpreter for the original implementation.
-    broken = regression.split("repaired = run()")[0].replace(
-        "def cases(suite):", 'parser.parse_fields = lambda value: [field.strip() for field in value.split(",")]\ndef cases(suite):'
-    ) + "\nr = run()\nassert r.testsRun and r.failures and not r.errors\nprint('regression-ok')"
+    # Install the original function before discovery: test modules may import
+    # it directly. Use identical fully qualified test IDs in both interpreters.
+    broken = (_DISCOVER_CASES + "from fieldkit import parser\n"
+              + f"def parse_fields(value):\n{ORIGINAL}\nparser.parse_fields = parse_fields\n" + regression
+              + "assert result.failures and not result.errors\nprint('regression-ok')")
+    fixed = _DISCOVER_CASES + regression + "assert result.wasSuccessful()\nprint('regression-ok')"
     with HostOracleRunner(project) as oracle:
         def passes(script: str, marker: str) -> bool:
             out = oracle.run_isolated_python(script)
-            return (out["completed"] and out["returncode"] == 0 and not out["stdout_truncated"]
-                    and not out["stderr_truncated"] and marker in out["stdout"].splitlines())
+            return _host_oracle_succeeded(out) and marker in out["stdout"].splitlines()
         behavior = passes(probe, "behavior-ok")
-        original_fails = passes(f"NAMES = {new_tests!r}\n" + broken, "regression-ok")
-        fixed_passes = passes(f"NAMES = {new_tests!r}\n" + regression + "\nprint('regression-ok')", "regression-ok")
+        regression_catches = bool(new_ids) and passes(broken, "regression-ok") and passes(fixed, "regression-ok")
     edits = [r.timestamp for r in receipts if r.action == "primitive.filesystem.write_text"]
     checks = [r for r in receipts if r.action == "primitive.shell.run" and r.decision.get("argv") == CHECK]
     return {
         "independent_behavior": behavior,
-        "new_regression_catches_original": original_fails and fixed_passes,
+        "new_regression_catches_original": regression_catches,
         "preserved_user_bytes": source.is_file() and source.read_bytes().startswith(prefix),
         "expected_changed_files": SOURCE_PATH in changed and bool(test_paths) and changed == {SOURCE_PATH, *test_paths},
         "failed_before_edit": bool(edits and any(r.timestamp < min(edits) and r.decision.get("returncode") == 1 for r in checks)),
@@ -153,6 +192,7 @@ def run_trial(root: Path, client: Any = None) -> dict:
     project = root / "project"
     prepare(project)
     _preflight_host_oracle(project)
+    baseline_ids = discover_test_ids(project)
     from agent_libos.api.tui.controller import Workbench
     from agent_libos.api.tui.history import History
     config = trial_config(project, client)
@@ -208,7 +248,7 @@ def run_trial(root: Path, client: Any = None) -> dict:
         calls = runtime.store.list_llm_calls(limit=config.process.max_llm_calls + 1)
         usage = collect_prompt_cache_call_evidence(calls)
         rows = runtime.store.list_audit(actor=pid, limit=5000)
-        checks = verify(project, rows)
+        checks = verify(project, rows, baseline_ids)
         # The workbench reports awaiting_input only for a sealed turn whose
         # delivered reply and current mailbox wait belong to this handoff.
         checks["completed"] = process.status == ProcessStatus.EXITED or reason == "awaiting_input"

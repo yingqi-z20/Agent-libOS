@@ -69,9 +69,9 @@ def test_receipts_follow_the_file_across_batches_and_a_runtime_reopen(tmp_path, 
             {k: v for k, v in m.items() if k != TOOL_RECEIPT_MARKER} for m in history
         ]}
         legacy.pop("tool_receipt_origins_recorded")
-        assert first.task_runs._history_with_receipt_origins(run.run_id, legacy) == history
+        assert first.task_runs._history_with_receipt_origins(run.run_id, run.root_pid, legacy) == history
         legacy["transcript_messages"][0]["content"] = "opaque provider text"
-        assert first.task_runs._history_with_receipt_origins(run.run_id, legacy) == legacy["transcript_messages"]
+        assert first.task_runs._history_with_receipt_origins(run.run_id, run.root_pid, legacy) == legacy["transcript_messages"]
     finally:
         first.close()
 
@@ -95,3 +95,64 @@ def test_receipts_follow_the_file_across_batches_and_a_runtime_reopen(tmp_path, 
                    for r in batch["results"])
     finally:
         second.close()
+
+
+def test_legacy_receipt_recovery_reads_only_visible_suffix_at_bound_call(tmp_path, monkeypatch):
+    config = replace(DEFAULT_CONFIG, task_runs=replace(
+        DEFAULT_CONFIG.task_runs, enabled=True, plaintext_payloads_enabled=True, ledger_page_size=1,
+    ))
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    actions = []
+    for number in range(8):
+        name = f"note-{number}.txt"
+        (workspace / name).write_text(str(number), encoding="utf-8")
+        actions.append([("read_text_file", {"path": name})])
+    runtime = Runtime.open(":memory:", config=config, substrate=LocalResourceProviderSubstrate(workspace))
+    try:
+        runtime.llm.client = _FileClient(actions)
+        run = runtime.task_runs.create(TaskRunSpecV1(
+            goal="Read the project notes", display_title="Notes", image_id="analysis-agent:v0",
+            retention=TaskRunRetention.PERMANENT,
+        ), client_request_id="notes")
+        runtime.filesystem.grant_workspace(run.root_pid, [CapabilityRight.READ], issued_by="test")
+        run = runtime.task_runs.run_until_blocked(
+            run.run_id, expected_revision=run.revision, command_id="read-seven", max_quanta=7,
+        )
+        point = runtime.store.get_task_run_resume_point(run.root_pid, complete_only=True)
+        transcript = json.loads(runtime.store.get_task_run_payload(point.transcript_payload_id).canonical_json)
+        assert len(transcript["transcript_messages"]) == 7
+        expected = transcript["transcript_messages"][-2:]
+        legacy = {**transcript, "transcript_messages": [
+            {k: v for k, v in message.items() if k != TOOL_RECEIPT_MARKER} for message in expected
+        ]}
+        legacy.pop("tool_receipt_origins_recorded")
+        runtime.task_runs.run_until_blocked(
+            run.run_id, expected_revision=run.revision, command_id="read-one-more", max_quanta=1,
+        )
+        pages, payloads = [], []
+        list_sources = runtime.store.list_task_run_replay_sources
+        get_payload = runtime.store.get_task_run_payload
+
+        def page(*args, **kwargs):
+            rows = list_sources(*args, **kwargs)
+            pages.append([row.llm_call_id for row in rows])
+            return rows
+
+        def get(payload_id):
+            payloads.append(payload_id)
+            return get_payload(payload_id)
+
+        monkeypatch.setattr(runtime.store, "list_task_run_replay_sources", page)
+        monkeypatch.setattr(runtime.store, "get_task_run_payload", get)
+        assert runtime.task_runs._history_with_receipt_origins(run.run_id, run.root_pid, legacy) == expected
+        assert len(pages) == len(payloads) == 2
+        assert pages[0] == [legacy["call_id"]]
+        for unbound_id in ("other-call", {"invalid": True}):
+            missing = {**legacy, "call_id": unbound_id}
+            assert runtime.task_runs._history_with_receipt_origins(
+                run.run_id, run.root_pid, missing
+            ) == legacy["transcript_messages"]
+        assert len(payloads) == 2
+    finally:
+        runtime.close()

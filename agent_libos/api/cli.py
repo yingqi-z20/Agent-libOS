@@ -21,7 +21,7 @@ from agent_libos.capability.manager import CapabilityManager
 from agent_libos.llm.interactive import coding_root, interactive_coding
 from agent_libos.api.tui.errors import WorkbenchInputError
 from agent_libos.api.interactive_coding import (
-    MODEL_RETRY_NOTICE, budget_notice, can_retry_model, restart_coding, retry_model, stop_coding,
+    MODEL_RETRY_NOTICE, budget_notice, can_retry_model, coding_process_tree, restart_coding, retry_model, stop_coding,
 )
 from agent_libos.config import DEFAULT_CONFIG, AgentLibOSConfig, load_config_file, load_config_from_project_root
 from agent_libos.evidence import (
@@ -47,7 +47,7 @@ from agent_libos.models import (
     ViewMode,
     process_state_to_mapping,
 )
-from agent_libos.models.exceptions import HumanApprovalRequired, LibOSError, NotFound
+from agent_libos.models.exceptions import HumanApprovalRequired, LibOSError, NotFound, ProcessTerminalCleanupRequired
 from agent_libos.models.exceptions import ValidationError as LibOSValidationError
 from agent_libos.models.task_runs import TaskRunStatus
 from agent_libos.modules import ModuleLoader
@@ -2362,7 +2362,9 @@ async def _advance_interactive_cli(runtime, args, state, human, queue, posted, r
         journal = _observe_cli_coding_turn(runtime, args, state, human)
     with interactive_coding(process, runtime.config.runtime.coding_image_id, human, args.message_channel, journal.guard):
         task = asyncio.create_task(runtime.scheduler.arun_until_idle(
-            runtime.arun_process_once, max_quanta=1, cancel_inflight_on_budget_exhaustion=False))
+            runtime.arun_process_once, max_quanta=1,
+            pids=coding_process_tree(runtime.uow.processes.list_child_processes, process.pid),
+            cancel_inflight_on_budget_exhaustion=False))
     while not task.done():
         done, _ = await asyncio.wait({task}, timeout=runtime.scheduler.poll_interval_s)
         if done:
@@ -5713,6 +5715,11 @@ def _coding_cli_command(runtime, parsed, state, human, channel) -> bool:
             journal = state.get("journal")
             previous = journal.observe(state["pid"]) if journal else None
             pid = restart_coding(runtime, state["pid"], parsed["body"], human, channel)
+        except ProcessTerminalCleanupRequired:
+            if runtime.process.get(state["pid"]).status in _TERMINAL_PROCESS_STATUSES:
+                state["stopped"] = state["announced"] = state["pid"]
+            print("Process cleanup is incomplete. Retry /restart <new task>.", file=sys.stderr, flush=True)
+            return True
         except LibOSValidationError as exc:
             print(str(exc), file=sys.stderr, flush=True)
             return True

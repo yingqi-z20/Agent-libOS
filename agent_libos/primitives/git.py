@@ -1476,6 +1476,24 @@ class GitPrimitive:
                 raise GitError(GitErrorCode.STALE_STATE.value, "Git blob differs from the pinned tree entry")
         return result
 
+    def worktree_tracks_file_mode(self, pid: str) -> bool:
+        """Return whether Git uses the working file's owner-execute bit."""
+        operation = "worktree_file_mode"
+
+        def read() -> tuple[bool, dict[str, Any]]:
+            configured = self._run(["config", "--bool", "--get", "core.filemode"], worktree_id="main")
+            if configured.returncode == 1 and not configured.stdout and not configured.stderr:
+                enabled = True  # Git's default when unset.
+            else:
+                value = self._require_success(configured, operation).stdout.strip()
+                if value not in (b"true", b"false"):
+                    raise GitError(GitErrorCode.COMMAND_FAILED.value, "invalid Git file mode policy")
+                enabled = value == b"true"
+            state = self.provider.repository_state(worktree=self._worktree_path("main"))
+            return enabled, {"worktree_id": state.layout.worktree_id, "state_token": self._state_token(state).token}
+
+        return self._read(pid, operation, read)
+
     def worktree_crlf_paths(self, pid: str, paths: Iterable[str]) -> set[str]:
         """Classify only selected dirty CRLF files using Git's index and EOL attributes."""
         selected = self._snapshot_paths(paths)
@@ -1577,6 +1595,32 @@ class GitPrimitive:
         args.append("--")
         args.extend(self._path_argv(paths))
         return args, base_oid, head_oid
+
+    def changed_commit_paths(self, pid: str, base: str, head: str) -> list[GitPath]:
+        """Read paths between immutable commits under the ordinary diff authority."""
+        if not all(isinstance(oid, str) and _OID_RE.fullmatch(oid) for oid in (base, head)):
+            raise ValidationError("commit path comparison requires full object ids")
+
+        def read() -> tuple[list[GitPath], dict[str, Any]]:
+            args, _, _ = self._diff_arguments(
+                scope="range", base=base, head=head, paths=(), worktree_id="main", name_only=True,
+            )
+            limit = self.config.git.output_hard_limit_bytes
+            names = self._require_success(self._run(args, worktree_id="main", max_output_bytes=limit), "diff")
+            raw = names.stdout
+            if len(raw) > limit or _sha256(raw) != names.stdout_sha256 or (raw and not raw.endswith(b"\0")):
+                raise GitError(GitErrorCode.COMMAND_FAILED.value, "incomplete Git path comparison")
+            paths = self._bounded_git_paths(raw)
+            state = self.provider.repository_state(worktree=self._worktree_path("main"))
+            return paths, {"base_oid": base, "head_oid": head, "changed_paths": len(paths), "paths_only": True,
+                           "worktree_id": state.layout.worktree_id, "state_token": self._state_token(state).token}
+
+        return self._read(
+            pid, "diff", read, right=CapabilityRight.DIFF,
+            extra={"scope": "range", "base": base, "head": head, "paths_only": True,
+                   "path_count": 0, "paths_sha256": _sha256(b"")},
+            flow_snapshot_resolver=lambda: self._range_read_flow_snapshot(base=base, head=head, worktree_id="main"),
+        )
 
     def diff(
         self,
@@ -6693,6 +6737,12 @@ class GitPrimitive:
 
     async def aworktree_crlf_paths(self, pid: str, paths: Iterable[str]) -> set[str]:
         return await self._async_call(self.worktree_crlf_paths, pid, paths)
+
+    async def aworktree_tracks_file_mode(self, pid: str) -> bool:
+        return await self._async_call(self.worktree_tracks_file_mode, pid)
+
+    async def achanged_commit_paths(self, pid: str, base: str, head: str) -> list[GitPath]:
+        return await self._async_call(self.changed_commit_paths, pid, base, head)
 
     async def adiff(
         self,

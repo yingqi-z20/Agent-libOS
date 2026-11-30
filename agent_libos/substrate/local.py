@@ -975,6 +975,7 @@ class LocalFilesystemProvider:
         """
 
         flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        flags |= getattr(os, "O_NONBLOCK", 0)
         if require_directory:
             flags |= getattr(os, "O_DIRECTORY", 0)
         try:
@@ -1446,7 +1447,7 @@ class LocalFilesystemProvider:
     ) -> Any:
         fd = self._open_under_root(
             target,
-            flags,
+            flags | getattr(os, "O_NONBLOCK", 0),
             windows_identity=windows_identity,
         )
         try:
@@ -1668,6 +1669,7 @@ class LocalFilesystemProvider:
             exists=True,
             kind=kind,
             size_bytes=observed.st_size if kind == "file" else None,
+            owner_executable=bool(observed.st_mode & stat.S_IXUSR) if kind == "file" else None,
             modified_at=datetime.fromtimestamp(
                 observed.st_mtime,
                 timezone.utc,

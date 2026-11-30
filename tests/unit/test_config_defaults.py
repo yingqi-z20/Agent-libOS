@@ -55,6 +55,16 @@ def _set_user_home(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
 
 class TestConfigDefaults:
 
+    @pytest.mark.parametrize(("name", "value"), [
+        ("tui_poll_interval_s", 0), ("tui_poll_interval_s", float("inf")), ("tui_poll_interval_s", True),
+        ("tui_history_page_size", -1), ("tui_history_page_size", 2.5), ("tui_history_page_size", True),
+    ])
+    def test_tui_polling_and_paging_require_positive_numeric_settings(self, name, value) -> None:
+        assert DEFAULT_CONFIG.gui.tui_poll_interval_s == 0.65
+        assert DEFAULT_CONFIG.gui.tui_history_page_size == 8
+        with pytest.raises(PydanticValidationError, match=name):
+            AgentLibOSConfig(gui=replace(DEFAULT_CONFIG.gui, **{name: value}))
+
     def test_jit_validation_default_allows_cold_deno_startup(self) -> None:
         assert DEFAULT_CONFIG.tools.jit_validation_timeout_s == 15.0
 

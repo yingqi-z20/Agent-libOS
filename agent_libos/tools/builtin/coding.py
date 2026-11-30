@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from agent_libos.config import DEFAULT_CONFIG
 from agent_libos.tools.base import SyncAgentTool, ToolContext, ToolPolicy
 from agent_libos.tools.builtin.filesystem import _WorkspaceFilesystemArgs
-from agent_libos.tools.coding_workspace import WorkspaceSearch, bounded_text, edit_source, read_source
+from agent_libos.tools.coding_workspace import WorkspaceSearch, bounded_text, edit_source, read_coding_source
 
 _LIMITS = DEFAULT_CONFIG.tools
 _READ = ToolPolicy(declared_permissions={"filesystem.read"}, timeout_s=None)
@@ -106,16 +106,16 @@ class ReadFileLinesTool(SyncAgentTool[ReadLinesArgs]):
         runtime = ctx.runtime
         limits = runtime.config.tools
         cwd = runtime.process.working_directory(ctx.pid)
-        source = read_source(runtime.filesystem, ctx.pid, args.path, cwd,
-                             limits.filesystem_read_hard_limit_bytes)
+        source = read_coding_source(runtime, ctx.pid, args.path, cwd)
         rows, next_line = source.window(args.start_line, min(args.count, limits.coding_read_lines))
         budget = limits.message_body_max_chars
+        preview_limit = min(budget, limits.coding_line_preview_chars)
         lines = []
         for number, row in enumerate(rows, args.start_line):
-            if budget <= 0:
+            text, shortened = bounded_text(row, preview_limit)
+            if len(text) > budget:
                 next_line = number
                 break
-            text, shortened = bounded_text(row, min(budget, limits.coding_line_preview_chars))
             lines.append({"line": number, "text": text, "truncated": shortened})
             budget -= len(text)
         return {"path": relpath(source.path, cwd), "content_sha256": source.sha256, "lines": lines, "next_line": next_line}

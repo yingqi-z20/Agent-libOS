@@ -445,6 +445,11 @@ optimization, resume source, or replay authority. The low-level `LLMClient`
 chaining support for explicitly supplied delta-style calls is outside the
 AgentProcess and Task Run recovery contract.
 
+When upgrading a store with a built-in `coding-agent:v0`, queued and active
+Runs keep that image definition. Newly launched default coding processes use
+`coding-agent:v1`. A Run that explicitly selects v0 uses the definition
+registered under that ID in its store.
+
 Durable Task Runs v1 certifies one dynamic-binding transition: a validated
 `activate_skill` call that is the sole action in a non-parallel model response.
 The Image/tool/provider request binding is hashed into the local LLM request

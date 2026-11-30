@@ -76,7 +76,7 @@ def _is_workspace_edit(record: AuditRecord) -> bool:
     return operation in {"switch", "integrate", "worktree", "apply_patch", "pull", "merge_pull_request"}
 
 
-def _latest_workspace_edit(runtime: Any, pid: str) -> str:
+def _latest_actor_edit(runtime: Any, pid: str) -> str:
     page_size = runtime.config.runtime.operation_recovery_page_size
     cursor = None
     while True:
@@ -91,13 +91,29 @@ def _latest_workspace_edit(runtime: Any, pid: str) -> str:
         cursor = records[0].record_id
 
 
+def _latest_workspace_edit(runtime: Any, pid: str) -> str:
+    """Children share the Runtime workspace even after they finish."""
+    latest = ""
+    pending = [pid]
+    seen: set[str] = set()
+    while pending:
+        actor = pending.pop()
+        if actor in seen:
+            continue
+        seen.add(actor)
+        latest = max(latest, _latest_actor_edit(runtime, actor))
+        pending.extend(p.pid for p in runtime.uow.processes.list_child_processes(actor))
+    return latest
+
+
 def coding_verification(runtime: Any, pid: str) -> list[dict]:
     """Project actual terminal command operations, including commands that never ran."""
     from agent_libos.models import DataFlowOutcome, DataSink
 
     evidence = runtime.uow.evidence
-    operations = evidence.list_operations(pid=pid, state="terminal", limit=runtime.config.runtime.operation_recovery_page_hard_limit)
-    commands = [op for op in operations if op.name == "tool.run_shell_command"][:runtime.config.tools.message_read_limit]
+    commands = evidence.list_operations(
+        pid=pid, state="terminal", name="tool.run_shell_command", limit=runtime.config.tools.message_read_limit,
+    )
     if not commands:
         return []
     latest_edit = _latest_workspace_edit(runtime, pid)

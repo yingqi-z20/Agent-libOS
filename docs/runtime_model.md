@@ -503,7 +503,7 @@ The current built-in image contracts are:
 | Image | Intended work | Initial model projection | Declared requirements |
 | --- | --- | --- | --- |
 | `base-agent:v0` | General runtime work and coordination | 5 Skill lifecycle/bootstrap schemas | configured Human write |
-| `coding-agent:v0` | Repository inspection, editing, Git, and verification | 5 Skill lifecycle/bootstrap schemas | configured Human write and workspace read |
+| `coding-agent:v1` | Repository inspection, editing, Git, and verification | 5 Skill lifecycle/bootstrap schemas | configured Human write and workspace read |
 | `maintenance-agent:v0` | Durable repository maintenance with a fixed reproduce/edit/test/Git/checkpoint/delivery contract | 13 narrow direct schemas | configured Human write and workspace read |
 | `research-agent:v0` | Source-backed evidence collection and synthesis across local and Host-registered integrations | 32 narrow direct schemas | configured Human write and workspace read |
 | `analysis-agent:v0` | Reproducible data analysis with explicit quality and verification gates | 25 narrow direct schemas | configured Human write and workspace read |
@@ -511,6 +511,10 @@ The current built-in image contracts are:
 | `review-agent:v0` | Evidence-first review; read-only unless repair is explicitly requested | 5 Skill lifecycle/bootstrap schemas | configured Human write and workspace read |
 | `toolmaker-agent:v0` | Import-free Deno/TypeScript JIT proposal, validation, and registration | 5 Skill lifecycle/bootstrap schemas | configured Human write |
 | `context-compressor:v0` | Structured context compaction | `process_exit` only | none |
+
+Fresh default stores also register the workspace-capable `coding-agent:v0`
+for callers that explicitly select it. An upgraded store keeps its existing
+built-in v0 definition. Select v1 for the current workspace tools on both.
 
 “Initial model projection” is not the complete static/callable table size. In
 particular, review's read-only posture is a prompt and launch-authority contract,

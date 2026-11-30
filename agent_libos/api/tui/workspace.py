@@ -5,16 +5,20 @@ from __future__ import annotations
 import difflib
 import json
 import re
-from collections import deque
-from dataclasses import dataclass, field
+from bisect import bisect_left
+from collections import defaultdict, deque
+from collections.abc import Iterator
+from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
+
+from markdown_it import MarkdownIt
 
 from agent_libos.human.terminal import terminal_safe_text
 from agent_libos.models import DataFlowContext, GitErrorCode, GitStatusKind
 from agent_libos.models.exceptions import CapabilityDenied, GitError, NotFound
 
-from agent_libos.tools.coding_workspace import SourceError, read_source
+from agent_libos.tools.coding_workspace import SourceError, read_source, source_lines
 
 from .errors import WorkbenchInputError
 
@@ -30,6 +34,11 @@ _MENTION = re.compile(
     r'(?:#(?P<lines>[^\s，。！？、；,;`"()\[\]{}]+))?'
 )
 _RANGE = re.compile(r"([1-9][0-9]{0,8})(?:-([1-9][0-9]{0,8}))?")
+_MARKDOWN_BLOCKS = MarkdownIt("commonmark").disable("inline")
+_BLANK_LINE = re.compile(r"^[ \t\r]*$", re.MULTILINE)
+_TICKS = re.compile(r"`+")
+_INLINE_TOKEN = re.compile(r"\\[\\`@]|`+|@")
+_TRAILING_PUNCTUATION = ".?!:"
 _NO_REPO = {
     GitErrorCode.NOT_REPOSITORY.value,
     GitErrorCode.GIT_UNAVAILABLE.value,
@@ -81,8 +90,50 @@ def _selectable(path: str) -> bool:
     return True
 
 
-def accepts_mention_after(previous_character: str) -> bool:
-    return not re.fullmatch(_WORD_BEFORE_MENTION, previous_character)
+def _prose_ranges(text: str) -> Iterator[tuple[int, int]]:
+    """Split at blank lines and fenced blocks while retaining original character offsets."""
+    boundaries = [match.span() for match in _BLANK_LINE.finditer(text)]
+    if "```" in text or "~~~" in text:
+        # CommonMark resolves quotation and list indentation, including a fence
+        # implicitly closed by the end of its enclosing container.
+        line_starts = [0, *(match.end() for match in re.finditer(r"\r\n?|\n", text)), len(text)]
+        for block in _MARKDOWN_BLOCKS.parse(text):
+            if block.type == "fence" and block.map:
+                first, end = block.map
+                boundaries.append((line_starts[first], line_starts[end]))
+        boundaries.sort()
+    start = 0
+    for left, right in boundaries:
+        if start < left:
+            yield start, left
+        start = max(start, right)
+    yield start, len(text)
+
+
+def _mention_matches(text: str, *, editing: bool = False) -> Iterator[re.Match[str]]:
+    for start, end in _prose_ranges(text):
+        # A code span ends at the next run of exactly as many backticks.
+        ticks: dict[int, list[int]] = defaultdict(list)
+        for tick in _TICKS.finditer(text, start, end):
+            ticks[len(tick[0])].append(tick.start())
+        while token := _INLINE_TOKEN.search(text, start, end):
+            start = token.end()
+            if token[0].startswith("`"):
+                width = len(token[0])
+                delimiters = ticks[width]
+                following = bisect_left(delimiters, start)
+                if following < len(delimiters):
+                    start = delimiters[following] + width
+                elif editing:
+                    break
+            elif token[0] == "@" and (match := _MENTION.match(text, token.start(), end)):
+                yield match
+                start = match.end()
+
+
+def accepts_mention_after(prefix: str) -> bool:
+    """Treat the pending keystroke like a reference, including unfinished code spans."""
+    return any(match.start() == len(prefix) for match in _mention_matches(prefix + "@x", editing=True))
 
 
 def mention_for_path(path: str) -> str:
@@ -91,7 +142,8 @@ def mention_for_path(path: str) -> str:
         return "@" + json.dumps(path, ensure_ascii=True)
     candidate = "@" + path
     match = _MENTION.fullmatch(candidate)
-    if match and match["path"] == path and not path.endswith(".") and '"' not in path and "\\" not in path:
+    if (match and match["path"] == path and path[-1] not in _TRAILING_PUNCTUATION
+            and '"' not in path and "\\" not in path):
         return candidate
     return "@" + json.dumps(path, ensure_ascii=False)
 
@@ -100,7 +152,7 @@ def resolve_mentions(runtime: Runtime, pid: str, text: str) -> list[Attachment]:
     result: list[Attachment] = []
     seen: set[tuple[str, int | None, int | None]] = set()
     remaining = runtime.config.tools.message_body_max_chars
-    for match in _MENTION.finditer(text):
+    for match in _mention_matches(text):
         path = match["path"]
         if path.startswith('"'):
             try:
@@ -108,11 +160,11 @@ def resolve_mentions(runtime: Runtime, pid: str, text: str) -> list[Attachment]:
             except ValueError as exc:
                 raise WorkbenchInputError("invalid quoted file reference") from exc
         else:
-            path = path.rstrip(".")
+            path = path.rstrip(_TRAILING_PUNCTUATION)
         path = _relative(path)
         start = end = None
         if match["lines"] is not None:
-            lines = _RANGE.fullmatch(match["lines"].rstrip(".?!:"))
+            lines = _RANGE.fullmatch(match["lines"].rstrip(_TRAILING_PUNCTUATION))
             if not lines:
                 raise WorkbenchInputError("use #first-last with positive line numbers")
             start = int(lines[1])
@@ -192,7 +244,7 @@ def search_files(runtime: Runtime, pid: str, query: str) -> FileMatches:
 
 @dataclass(frozen=True)
 class _File:
-    mode: str
+    mode: str | None
     data: bytes | None
     incomplete: bool = False
 
@@ -218,7 +270,7 @@ class Snapshot:
         return not self.git or self.repository_id == previous.repository_id
 
 
-def _working_file(runtime: Runtime, pid: str, path: str, mode: str, limit: int) -> _File | None:
+def _working_file(runtime: Runtime, pid: str, path: str, mode: str | None, limit: int) -> _File | None:
     if mode == "000000":
         return None
     if limit <= 0 or mode in {"120000", "160000"}:
@@ -227,22 +279,24 @@ def _working_file(runtime: Runtime, pid: str, path: str, mode: str, limit: int) 
         item = runtime.filesystem.read_bytes(pid, _relative(path), cwd=".", max_bytes=limit)
     except NotFound:
         return None
+    if mode is None and item.owner_executable is not None:
+        mode = "100755" if item.owner_executable else "100644"
     return _File(mode, item.content, item.truncated)
 
 
-def _git_files(runtime: Runtime, pid: str, snap: Snapshot) -> dict[str, str]:
+def _git_files(runtime: Runtime, pid: str, snap: Snapshot) -> dict[str, str | None]:
     status = runtime.git.status(pid)
     snap.git = True
     snap.head = status.head_oid
     snap.token = status.state.token
     snap.repository_id = status.repository_id
     snap.partial |= status.truncated
-    paths: dict[str, str] = {}
+    paths: dict[str, str | None] = {}
     for entry in status.entries:
         if entry.path.lossy or not _selectable(entry.path.display):
             snap.partial = True
             continue
-        paths[entry.path.display] = entry.worktree_mode or "100644"
+        paths[entry.path.display] = entry.worktree_mode
         if entry.original_path:
             if entry.original_path.lossy or not _selectable(entry.original_path.display):
                 snap.partial = True
@@ -251,7 +305,7 @@ def _git_files(runtime: Runtime, pid: str, snap: Snapshot) -> dict[str, str]:
     return paths
 
 
-def _capture_paths(runtime: Runtime, pid: str, snap: Snapshot, baseline: Snapshot | None) -> dict[str, str]:
+def _capture_paths(runtime: Runtime, pid: str, snap: Snapshot, baseline: Snapshot | None) -> dict[str, str | None]:
     if baseline is None or baseline.git:
         try:
             paths = _git_files(runtime, pid, snap)
@@ -264,7 +318,7 @@ def _capture_paths(runtime: Runtime, pid: str, snap: Snapshot, baseline: Snapsho
             if exc.code not in _NO_REPO:
                 raise
     paths, snap.partial = _file_listing(runtime, pid)
-    return dict.fromkeys(paths, "100644")
+    return dict.fromkeys(paths)
 
 
 def _comparison_paths(runtime: Runtime, pid: str, before: Snapshot, after: Snapshot) -> set[str]:
@@ -276,8 +330,7 @@ def _comparison_paths(runtime: Runtime, pid: str, before: Snapshot, after: Snaps
         return candidates
     # A commit can leave both boundaries clean. Include every path that
     # changed between the two pinned commits, independent of patch text size.
-    change = runtime.git.diff(pid, scope="range", base=before.head, head=after.head, max_bytes=1)
-    for path in change.changed_paths:
+    for path in runtime.git.changed_commit_paths(pid, before.head, after.head):
         if path.lossy or not _selectable(path.display):
             after.partial = True
         else:
@@ -308,6 +361,20 @@ def _capture_preimages(
     after.partial |= len(candidates) > limit
 
 
+def _normalize_worktree_files(runtime: Runtime, pid: str, snap: Snapshot, modes: dict[str, str | None]) -> None:
+    # When fileMode is disabled, Git stages newly added regular files as
+    # 100644 even if the underlying filesystem reports an execute bit.
+    executable = {path: item for path, item in snap.files.items()
+                  if item and modes.get(path) is None and item.mode == "100755"}
+    if executable and not runtime.git.worktree_tracks_file_mode(pid):
+        for path, item in executable.items():
+            snap.files[path] = replace(item, mode="100644")
+    crlf = [path for path, item in snap.files.items()
+            if item and not item.incomplete and item.data and b"\r\n" in item.data]
+    if crlf:
+        snap.normalized_crlf = runtime.git.worktree_crlf_paths(pid, crlf)
+
+
 def capture_snapshot(runtime: Runtime, pid: str, *, baseline: Snapshot | None = None) -> Snapshot:
     """Capture dirty bytes only in Git. Resolve clean preimages from pinned commits."""
     snap = Snapshot(patch_limit=runtime.config.git.patch_max_bytes)
@@ -328,10 +395,7 @@ def capture_snapshot(runtime: Runtime, pid: str, *, baseline: Snapshot | None = 
             if item and item.data:
                 remaining -= len(item.data)
         if snap.git:
-            crlf = [path for path, item in snap.files.items()
-                    if item and not item.incomplete and item.data and b"\r\n" in item.data]
-            if crlf:
-                snap.normalized_crlf = runtime.git.worktree_crlf_paths(pid, crlf)
+            _normalize_worktree_files(runtime, pid, snap, paths)
         if baseline is not None and baseline.git and snap.git:
             _capture_preimages(runtime, pid, baseline, snap, remaining, per_file)
         if snap.git and paths:
@@ -353,30 +417,54 @@ def _file_lines(version: _File | None) -> list[str]:
         return []
     if b"\0" in version.data:
         raise ValueError("binary file")
-    return version.data.decode("utf-8").splitlines(keepends=True)
+    return source_lines(version.data.decode("utf-8"))
 
 
-def _unified(path: str, old: _File | None, new: _File | None) -> str:
+def _incomplete_diff(path: str, old: _File | None, new: _File | None) -> str | None:
+    if old is None or new is None:
+        kind = "added" if old is None else "deleted"
+        return f"[{kind}, contents unavailable] {path}\n"
+    if old.mode and new.mode and old.mode != new.mode:
+        return f"[modified, contents unavailable] {path}\nmode {old.mode} -> {new.mode}\n"
+    if old.data is not None and new.data is not None:
+        common = min(len(old.data), len(new.data))
+        # A truncated prefix has at least one more byte beyond those captured.
+        grew = new.incomplete and not old.incomplete and len(new.data) >= len(old.data)
+        shrank = old.incomplete and not new.incomplete and len(old.data) >= len(new.data)
+        if grew or shrank or old.data[:common] != new.data[:common]:
+            return f"[modified, contents truncated] {path}\n"
+    return None
+
+
+def _unified(path: str, old: _File | None, new: _File | None) -> str | None:
     if any(item and item.incomplete for item in (old, new)):
-        return f"[binary, truncated, or unavailable] {path}\n"
+        return _incomplete_diff(path, old, new)
     if old == new:
-        return ""
+        return None if old and old.mode is None else ""
+    mode_change = ""
+    if old and new and old.mode != new.mode:
+        if old.mode and new.mode:
+            mode_change = f"mode {old.mode} -> {new.mode}\n"
+        elif old.data == new.data:
+            return None
+    return _text_patch(path, old, new, mode_change)
+
+
+def _text_patch(path: str, old: _File | None, new: _File | None, mode_change: str) -> str:
     try:
         a = _file_lines(old)
         b = _file_lines(new)
     except ValueError:
-        return f"[binary changed] {path}\n"
+        return f"[binary changed] {path}\n" + mode_change
     kind = "added" if old is None else "deleted" if new is None else "modified"
-    header = f"[{kind}] {path}\n"
-    if old and new and old.mode != new.mode:
-        header += f"mode {old.mode} -> {new.mode}\n"
+    header = f"[{kind}] {path}\n" + mode_change
     rows = difflib.unified_diff(
         a, b, fromfile=f"a/{path}" if old else "/dev/null", tofile=f"b/{path}" if new else "/dev/null"
     )
     return header + "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in rows)
 
 
-def _turn_file_diff(path: str, before: Snapshot, after: Snapshot) -> str:
+def _turn_file_diff(path: str, before: Snapshot, after: Snapshot) -> str | None:
     if path not in before.files and path not in after.clean_before and (before.partial or before.git):
         return f"[baseline unavailable] {path}\n"
     if path not in after.files and (after.partial or after.git):
@@ -392,6 +480,17 @@ def _turn_file_diff(path: str, before: Snapshot, after: Snapshot) -> str:
     return _unified(path, old, new)
 
 
+def _turn_diff_paths(before: Snapshot, after: Snapshot) -> set[str]:
+    if before.git and before.token is not None and before.token == after.token:
+        # Git hashes dirty regular files in full, but only the directory entry
+        # for a gitlink or an untracked nested repository.
+        return {
+            path for snap in (before, after) for path, item in snap.files.items()
+            if path.endswith("/") or (item is not None and item.mode == "160000")
+        }
+    return set(before.files) | set(after.files) | set(after.clean_before)
+
+
 def turn_diff(before: Snapshot | None, after: Snapshot | None) -> LabeledText:
     flow = DataFlowContext.aggregate(snap.flow for snap in (before, after) if snap is not None)
     if before is None or after is None:
@@ -401,8 +500,16 @@ def turn_diff(before: Snapshot | None, after: Snapshot | None) -> LabeledText:
     rows: list[str] = []
     if before.partial or after.partial:
         rows.append("[partial workspace snapshot]\n")
-    paths = set(before.files) | set(after.files) | set(after.clean_before)
-    rows.extend(_turn_file_diff(path, before, after) for path in sorted(paths))
+    uncertain = []
+    for path in sorted(_turn_diff_paths(before, after)):
+        change = _turn_file_diff(path, before, after)
+        if change is None:
+            uncertain.append(path)
+        else:
+            rows.append(change)
+    if uncertain:
+        rows.append("[unable to compare fully]\n")
+        rows.extend(path + "\n" for path in uncertain)
     return LabeledText(_bounded_text(rows, after.patch_limit) or "[no changes]", flow)
 
 

@@ -27,6 +27,7 @@ RELEASE_TARGET_VERSION = "1.6.0"
 REPOSITORY_URL = "https://github.com/yingqi-z20/Agent-libOS"
 CORE_REQUIREMENTS = (
     "jsonschema<5,>=4.25.0",
+    "markdown-it-py<5,>=4.2.0",
     "openai<3,>=2.52.0",
     "pathspec<2,>=1.1.1",
     "psutil<8,>=7.0.0",

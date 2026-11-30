@@ -14,6 +14,23 @@ from agent_libos.models.exceptions import CapabilityDenied
 from agent_libos.substrate import LocalResourceProviderSubstrate
 
 
+def test_nested_markdown_fences_only_attach_files_in_surrounding_prose(tmp_path: Path) -> None:
+    (tmp_path / "actual.py").write_text("selected", encoding="utf-8")
+    runtime = Runtime.open(":memory:", substrate=LocalResourceProviderSubstrate(tmp_path), module_manifests=())
+    try:
+        pid = runtime.process.spawn(goal="inspect a quoted example")
+        runtime.filesystem.grant_workspace(pid, ["read"], issued_by="host")
+        message = (
+            "> ~~~python\r\n> @dataclass\r\n> ~~~\r\n"
+            "1. Outer item\n\n   - ````python\n     @nested\n\n     ```\n     @still_code\n     ````\n\n"
+            "> > ~~~\n> > @literal\n"
+            "See @actual.py"
+        )
+        assert [item.path for item in resolve_mentions(runtime, pid, message)] == ["actual.py"]
+    finally:
+        runtime.shutdown()
+
+
 @pytest.mark.skipif(not shutil.which("git"), reason="requires git")
 def test_git_preimage_requires_read_and_preserves_lineage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -35,6 +52,15 @@ def test_git_preimage_requires_read_and_preserves_lineage(tmp_path: Path, monkey
             runtime.git.read_commit_files(observer, oid, ["file"], max_bytes=128, total_bytes=128)
         with pytest.raises(CapabilityDenied):
             runtime.git.worktree_crlf_paths(observer, ["file"])
+        with pytest.raises(CapabilityDenied):
+            runtime.git.worktree_tracks_file_mode(observer)
+        readonly = runtime.process.spawn(goal="read without diff authority")
+        runtime.capability.issue_trusted(readonly, "git:workspace", ["read"], issued_by="host")
+        with pytest.raises(CapabilityDenied):
+            runtime.git.changed_commit_paths(readonly, oid, oid)
+        with runtime.data_flow.activate(DataFlowContext(labels=DataLabels(sensitivity="secret"))):
+            assert runtime.git.changed_commit_paths(observer, oid, oid) == []
+            assert runtime.data_flow.current_context().labels.sensitivity.value == "secret"
         runtime.capability.issue_trusted(observer, "git:workspace", ["read"], issued_by="host")
         with runtime.data_flow.activate(DataFlowContext(labels=DataLabels(sensitivity="secret"))):
             entry = runtime.git.read_commit_file(observer, oid, "file", max_bytes=128)
@@ -53,6 +79,9 @@ def test_git_preimage_requires_read_and_preserves_lineage(tmp_path: Path, monkey
             runtime.git.worktree_crlf_paths(observer, ["file"])
             assert runtime.data_flow.current_context().labels.sensitivity.value == "secret"
         records = runtime.audit.trace()
+        assert any(r.action == "primitive.git.diff" and r.decision.get("paths_only") for r in records)
+        assert any(r.actor == readonly and r.target == "git:workspace"
+                   and r.decision.get("allowed") is False for r in records)
         assert any(r.action == "primitive.git.worktree_crlf_paths" and r.actor == observer for r in records)
         assert any(r.action == "primitive.git.read_commit_file" and r.actor == observer for r in records)
         assert any(r.target == "git:workspace" and r.decision.get("allowed") is False for r in records)

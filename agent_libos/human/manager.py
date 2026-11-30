@@ -5225,6 +5225,8 @@ class HumanObjectManager:
     def recover_prepared_output(self, effect: Any) -> None:
         """Undo a durable output claim that never reached the Human provider."""
 
+        if self.presentation.is_prepared_view(effect):
+            return  # Displaying an existing request never claims its delivery.
         context = effect.provider_metadata.get("context")
         request_id = context.get("request_id") if isinstance(context, dict) else None
         if not isinstance(request_id, str) or not request_id:

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -47,6 +49,25 @@ def test_file_picker_and_range_use_workspace_primitive_and_exact_content(project
     denied = runtime.process.spawn(goal="No access")
     with pytest.raises(CapabilityDenied):
         resolve_mentions(runtime, denied, '@"a name.py"')
+
+
+def test_only_prose_references_attach_files_and_sentence_punctuation_is_optional(project):
+    root, runtime, pid = project
+    (root / "main.py").write_text("one\ntwo\n", encoding="utf-8")
+    (root / "bang!").write_text("exact", encoding="utf-8")
+    text = (
+        "Explain `@dataclass` and ``a ` @other`` or \\@literal.\n"
+        "````python\n@dataclass\n```\n@still_code\n````\n"
+        "~~~python\n@property\n~~~\n"
+        "Look at @main.py?! @main.py: @main.py. and @main.py#2!\n"
+        f"And {mention_for_path('bang!')}."
+    )
+    attachments = resolve_mentions(runtime, pid, text)
+    assert [(item.path, item.content) for item in attachments] == [
+        ("main.py", "one\ntwo\n"), ("main.py", "two\n"), ("bang!", "exact"),
+    ]
+    assert all(mention_for_path("name" + mark) == f'@"name{mark}"' for mark in ".?!:")
+    assert resolve_mentions(runtime, pid, "```python\n@unclosed") == []
 
 
 @pytest.mark.skipif(not shutil.which("git"), reason="requires git")
@@ -95,6 +116,157 @@ def test_plain_directory_turn_diff_and_binary(project):
     assert "[binary changed] binary" in result.text
     assert "[added] empty" in result.text
     assert "Git unavailable" in workspace_diff(runtime, pid).text
+
+
+def test_truncated_plain_file_is_separate_from_confirmed_changes(project):
+    root, runtime, pid = project
+    data = b"prefix" * runtime.config.tools.filesystem_read_max_bytes
+    (root / "large").write_bytes(data)
+    before = capture_snapshot(runtime, pid)
+    (root / "large").write_bytes(data + b"changed suffix")
+    (root / "a-small").write_bytes(b"added\n")
+    delta = turn_diff(before, capture_snapshot(runtime, pid, baseline=before)).text
+    assert "[added] a-small" in delta
+    assert delta.endswith("[unable to compare fully]\nlarge\n")
+
+
+@pytest.mark.parametrize("exact_limit", [False, True], ids=["short-complete-file", "complete-at-limit"])
+def test_complete_and_truncated_lengths_confirm_growth_and_shrinkage(project, exact_limit):
+    root, runtime, pid = project
+    limit = runtime.config.tools.filesystem_read_max_bytes
+    path = root / "log"
+    complete = b"x" * (limit if exact_limit else 1)
+    path.write_bytes(complete)
+    before = capture_snapshot(runtime, pid)
+    path.write_bytes(b"x" * (limit + 1))
+    larger = capture_snapshot(runtime, pid, baseline=before)
+    expected = "[modified, contents truncated] log\n"
+    assert turn_diff(before, larger).text == expected
+    path.write_bytes(complete)
+    assert turn_diff(larger, capture_snapshot(runtime, pid, baseline=larger)).text == expected
+
+
+def test_shorter_capture_of_unchanged_file_keeps_length_uncertain(project, monkeypatch):
+    root, runtime, pid = project
+    monkeypatch.setattr(runtime, "config", replace(runtime.config, git=replace(runtime.config.git, patch_max_bytes=128)))
+    (root / "log").write_bytes(b"x" * 80)
+    before = capture_snapshot(runtime, pid)
+    # The new file leaves 48 bytes for the same 80-byte log.
+    (root / "a").write_bytes(b"\0" * 80)
+    after = capture_snapshot(runtime, pid, baseline=before)
+    assert turn_diff(before, after).text.endswith("[unable to compare fully]\nlog\n")
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="requires git")
+@pytest.mark.parametrize("tracked", [True, False], ids=["submodule", "untracked-repository"])
+def test_equal_git_tokens_leave_dirty_nested_repository_uncertain(project, monkeypatch, tracked):
+    root, runtime, pid = project
+    nested = root / "nested"
+    nested.mkdir()
+
+    def git(cwd, *args):
+        subprocess.run(["git", "-c", "user.name=Host", "-c", "user.email=host@example.test",
+                        "-c", "commit.gpgsign=false", *args], cwd=cwd, check=True, capture_output=True)
+
+    git(nested, "init", "-q")
+    path = nested / "module.txt"
+    path.write_bytes(b"baseline\n")
+    git(nested, "add", "module.txt")
+    git(nested, "commit", "-qm", "module")
+    git(root, "init", "-q")
+    if tracked:
+        git(root, "add", "nested")
+    git(root, "commit", "--allow-empty", "-qm", "baseline")
+    # An unchanged regular file consumes the entire file-content budget.
+    # Its bytes are still covered by the Git token.
+    monkeypatch.setattr(runtime, "config", replace(runtime.config, git=replace(runtime.config.git, patch_max_bytes=128)))
+    (root / "large").write_bytes(b"x" * 200)
+    path.write_bytes(b"first edit\n")
+    before = capture_snapshot(runtime, pid)
+    path.write_bytes(b"second edit\n")
+    after = capture_snapshot(runtime, pid, baseline=before)
+    assert before.token is not None and before.token == after.token
+    listed_path = "nested" if tracked else "nested/"
+    assert turn_diff(before, after).text == f"[unable to compare fully]\n{listed_path}\n"
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="requires git")
+def test_commit_path_comparison_keeps_small_files_when_patch_exceeds_limit(project, monkeypatch):
+    root, runtime, pid = project
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=Host", "-c", "user.email=host@example.test",
+                        "-c", "commit.gpgsign=false", *args], cwd=root, check=True)
+
+    git("init", "-q")
+    git("commit", "-qm", "initial", "--allow-empty")
+    before = capture_snapshot(runtime, pid)
+    monkeypatch.setattr(runtime.git, "config", replace(
+        runtime.config, git=replace(runtime.config.git, patch_hard_limit_bytes=1024, patch_max_bytes=512),
+    ))
+    (root / "large").write_bytes(b"many rows\n" * runtime.config.tools.filesystem_read_max_bytes)
+    (root / "small").write_bytes(b"added\n")
+    git("add", ".")
+    git("commit", "-qm", "mixed files")
+    delta = turn_diff(before, capture_snapshot(runtime, pid, baseline=before)).text
+    assert "[added, contents unavailable] large" in delta
+    assert "[added] small" in delta and "+added" in delta
+    monkeypatch.setattr(runtime.git, "config", replace(
+        runtime.git.config, git=replace(runtime.git.config.git, status_entry_limit=1, status_entry_hard_limit=1),
+    ))
+    with pytest.raises(GitError, match="entry hard limit"):
+        runtime.git.changed_commit_paths(pid, before.head, runtime.git.status(pid).head_oid)
+
+
+@pytest.mark.skipif(os.name != "posix" or not shutil.which("git"), reason="requires POSIX file modes and Git")
+@pytest.mark.parametrize("tracks_mode", [True, False])
+def test_untracked_file_mode_is_observed_before_and_after_commit(project, tracks_mode):
+    root, runtime, pid = project
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=Host", "-c", "user.email=host@example.test",
+                        "-c", "commit.gpgsign=false", *args], cwd=root, check=True)
+
+    git("init", "-q")
+    git("config", "core.fileMode", str(tracks_mode).lower())
+    git("commit", "-qm", "initial", "--allow-empty")
+    large = root / "zzz-large"
+    large.write_bytes(b"x" * (runtime.config.tools.filesystem_read_max_bytes + 1))
+    script = root / "script"
+    script.write_bytes(b"code\n")
+    script.chmod(0o644)
+    before = capture_snapshot(runtime, pid)
+    assert turn_diff(before, capture_snapshot(runtime, pid, baseline=before)).text == "[no changes]"
+    script.chmod(0o755)
+    executable = capture_snapshot(runtime, pid, baseline=before)
+    assert ("mode 100644 -> 100755" in turn_diff(before, executable).text) == tracks_mode
+    # Remove the unrelated incomplete snapshot before checking the
+    # clean-commit boundary for the script alone.
+    large.unlink()
+    executable = capture_snapshot(runtime, pid)
+    git("add", "script")
+    git("commit", "-qm", "add executable")
+    committed = capture_snapshot(runtime, pid, baseline=executable)
+    assert turn_diff(executable, committed).text == "[no changes]"
+    git("config", "core.fileMode", str(not tracks_mode).lower())
+    assert runtime.git.worktree_tracks_file_mode(pid) is (not tracks_mode)
+
+
+def test_custom_provider_without_mode_preserves_read_and_uncertainty(project, monkeypatch):
+    root, runtime, pid = project
+    (root / "sample").write_bytes(b"content")
+    provider_state = runtime.filesystem.provider.state
+
+    def legacy_state(path):
+        current = provider_state(path)
+        return SimpleNamespace(exists=current.exists, kind=current.kind,
+                               modified_at=current.modified_at, size_bytes=current.size_bytes)
+
+    monkeypatch.setattr(runtime.filesystem.provider, "state", legacy_state)
+    assert runtime.filesystem.read_bytes(pid, "sample", max_bytes=32).owner_executable is None
+    before = capture_snapshot(runtime, pid)
+    after = capture_snapshot(runtime, pid, baseline=before)
+    assert turn_diff(before, after).text == "[unable to compare fully]\nsample\n"
 
 
 @pytest.mark.skipif(not shutil.which("git"), reason="requires git")

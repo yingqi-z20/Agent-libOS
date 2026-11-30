@@ -6,7 +6,6 @@ import json
 import math
 import threading
 import time
-from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -1137,7 +1136,7 @@ class TaskRunManager:
                     ),
                 )
                 raise ValidationError("TaskRun resume transcript is invalid")
-            transcript_messages = self._history_with_receipt_origins(run_id, transcript)
+            transcript_messages = self._history_with_receipt_origins(run_id, pid, transcript)
             raw_transcript_labels = transcript.get("data_labels")
             if raw_transcript_labels is not None:
                 labels_to_aggregate.append(
@@ -1937,7 +1936,7 @@ class TaskRunManager:
                 not self._valid_replay_message(item) for item in prior_messages
             ):
                 raise ValidationError("TaskRun continuation transcript is invalid")
-            prior_messages = self._history_with_receipt_origins(record.run_id, prior_transcript)
+            prior_messages = self._history_with_receipt_origins(record.run_id, pid, prior_transcript)
             now = utc_now()
             bounded = self._bounded_transcript_projection(
                 record.run_id, pid, [*prior_messages, message], prior=prior,
@@ -4749,7 +4748,7 @@ class TaskRunManager:
     ) -> tuple[TaskRunPayload, TaskRunPayload | None, TaskRunPayload | None, str] | None:
         new_messages = self._outcome_replay_messages(outcome)
         messages = [
-            *self._history_with_receipt_origins(record.run_id, prior_payload),
+            *self._history_with_receipt_origins(record.run_id, pid, prior_payload),
             *new_messages,
         ]
         now = utc_now()
@@ -12026,39 +12025,66 @@ class TaskRunManager:
         return selected
 
     def _history_with_receipt_origins(
-        self, run_id: str, transcript: Mapping[str, Any],
+        self, run_id: str, pid: str, transcript: Mapping[str, Any],
     ) -> list[dict[str, Any]]:
         messages = [dict(item) for item in transcript.get("transcript_messages", [])]
         head = transcript.get("latest_outcome_sha256")
-        if not messages or not head or transcript.get("tool_receipt_origins_recorded") is True:
+        call_id = transcript.get("call_id")
+        if not messages or transcript.get("tool_receipt_origins_recorded") is True:
             return messages
-        # Older heads have no origin bits. Recover them only if the ordered
-        # local outcomes reproduce the visible suffix at this exact head.
-        # Unavailable evidence or interleaved hosted text leaves the original
-        # transcript intact. The next settlement carries the verified bits.
-        recovered: deque[dict[str, Any]] = deque(maxlen=len(messages))
-        for payload in self._store.list_task_run_payloads(
-            run_id, role="pending_action", label=_STAGED_OUTCOME_LABEL,
-        ):
-            try:
-                wrapper = self._decode_payload(payload, role="pending_action")
-                outcome = self._validated_outcome_manifest(wrapper["outcome"])
-                if self._sha256(outcome) != wrapper["outcome_sha256"]:
-                    return messages
-                recovered.extend(self._outcome_replay_messages(outcome))
-            except (ValidationError, KeyError, TypeError, ValueError):
-                return messages
-            if wrapper.get("call_id") != transcript.get("call_id") or wrapper["outcome_sha256"] != head:
-                continue
-            stripped = [
-                {k: v for k, v in item.items() if k != TOOL_RECEIPT_MARKER} for item in recovered
-            ]
-            if stripped == messages:
-                for original, matched in zip(messages, recovered, strict=True):
-                    if TOOL_RECEIPT_MARKER in matched:
-                        original[TOOL_RECEIPT_MARKER] = True
-            break
+        if not isinstance(call_id, str) or not call_id or not isinstance(head, str) or not head:
+            return messages
+        # Only replace the original messages after the entire visible suffix
+        # matches. A compacted transcript can begin partway through a batch.
+        recovered: list[dict[str, Any]] = []
+        try:
+            for item in self._legacy_replay_sources(run_id, pid, call_id, head, len(messages)):
+                for matched in reversed(self._staged_replay_messages(item)):
+                    original = messages[-len(recovered) - 1]
+                    if {k: v for k, v in matched.items() if k != TOOL_RECEIPT_MARKER} != original:
+                        return messages
+                    recovered.append(matched)
+                    if len(recovered) == len(messages):
+                        return list(reversed(recovered))
+        except (ValidationError, KeyError, TypeError, ValueError):
+            return messages
         return messages
+
+    def _legacy_replay_sources(
+        self, run_id: str, pid: str, call_id: str, head: str, visible_messages: int,
+    ) -> Iterator[TaskRunLedgerItem]:
+        before = None
+        remaining = self.config.task_runs.recovery_page_hard_limit
+        anchored = False
+        while remaining > 0:
+            limit = min(remaining, visible_messages, self.config.task_runs.ledger_page_size)
+            page = self._store.list_task_run_replay_sources(run_id, pid, call_id, before_seq=before, limit=limit)
+            for item in page:
+                if not anchored:
+                    anchored = item.llm_call_id == call_id and item.metadata.get("outcome_sha256") == head
+                    if not anchored:
+                        continue
+                if item.status == "provider_continuation":
+                    return
+                yield item
+            if len(page) < limit:
+                return
+            before = page[-1].seq
+            remaining -= len(page)
+
+    def _staged_replay_messages(self, item: TaskRunLedgerItem) -> list[dict[str, Any]]:
+        payload = self._store.get_task_run_payload(item.payload_id) if item.payload_id else None
+        if (payload is None or payload.run_id != item.run_id or payload.role != "pending_action"
+                or payload.label != _STAGED_OUTCOME_LABEL):
+            raise ValidationError("TaskRun replay source lost its staged payload")
+        wrapper = self._decode_payload(payload, role="pending_action")
+        outcome = self._validated_outcome_manifest(wrapper["outcome"])
+        digest = self._sha256(outcome)
+        if (wrapper.get("kind") != "completed_outcome" or wrapper.get("state") != "staged"
+                or wrapper.get("call_id") != item.llm_call_id or wrapper.get("outcome_sha256") != digest
+                or item.metadata.get("outcome_sha256") != digest):
+            raise ValidationError("TaskRun replay source does not match its ledger binding")
+        return self._outcome_replay_messages(outcome)
 
     def _outcome_replay_messages(
         self,

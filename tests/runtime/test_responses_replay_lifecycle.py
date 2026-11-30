@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,6 +12,74 @@ from agent_libos.llm.client import LLMCompletion
 from agent_libos.models import CapabilityRight, DataFlowContext, TaskRunSpecV1, TaskRunStatus
 from agent_libos.utils.serde import dumps
 from tests.runtime.test_responses_replay_executor import CONFIG, IMAGE, SECRET, ReplayClient, completion, register
+
+
+@pytest.mark.parametrize("layout", ["legacy_v1", "cache_optimized_v2"])
+@pytest.mark.parametrize("prefix", ["current", "previous-one-shot", "previous-interactive"])
+def test_coding_replay_survives_interactive_attach_and_detach(tmp_path, monkeypatch, layout, prefix):
+    from agent_libos.llm.interactive import (
+        ATTACHED_MODE, CODING_COMPLETION_CONTRACT, LEGACY_INTERACTIVE_SUFFIX, ONE_SHOT_MODE, interactive_coding,
+    )
+    from agent_libos.llm.prompt import build_system_prompt
+
+    config = replace(CONFIG, llm=replace(CONFIG.llm, prompt_layout=layout))
+    db = tmp_path / "coding.sqlite"
+    rt = Runtime.open(db, config=config)
+    try:
+        image = config.runtime.coding_image_id if prefix == "current" else "coding-agent:v0"
+        pid = rt.process.spawn(image=image, goal="Discover timing tools.")
+        first = ReplayClient([completion(1, name="discover_skills", arguments={"query": "time"})])
+        rt.llm.client = first
+        with monkeypatch.context() as patch:
+            attached = prefix == "previous-interactive"
+            if prefix != "current":
+                build_messages = rt.llm._build_model_messages
+
+                def previous_messages(**kwargs):
+                    messages = build_messages(**kwargs)
+                    messages[0]["content"] = build_system_prompt(kwargs["image"]) + (LEGACY_INTERACTIVE_SUFFIX if attached else "")
+                    messages[1]["content"] = messages[1]["content"].removesuffix("\n\n" + (ATTACHED_MODE if attached else ONE_SHOT_MODE))
+                    return messages
+
+                patch.setattr(rt.llm, "_build_model_messages", previous_messages)
+            attachment = interactive_coding(rt.process.get(pid), config.runtime.coding_image_id, "owner", "cli")
+            with attachment if attached else nullcontext():
+                assert rt.run_process_once(pid)["ok"]
+            if prefix == "current":
+                assert CODING_COMPLETION_CONTRACT in first.inputs[0][0]["content"]
+                assert first.inputs[0][-1]["content"].endswith(ONE_SHOT_MODE)
+    finally:
+        rt.close()
+
+    rt = Runtime.open(db, config=config)
+    try:
+        next_calls = ReplayClient([completion(i, name="discover_skills", arguments={"query": "time"}) for i in (2, 3)])
+        rt.llm.client = next_calls
+        with interactive_coding(rt.process.get(pid), rt.config.runtime.coding_image_id, "owner", "cli"):
+            outcome = rt.run_process_once(pid)
+            assert outcome["ok"], outcome
+        outcome = rt.run_process_once(pid)
+        assert outcome["ok"], outcome
+        assert all(items[0] == first.inputs[0][0] for items in next_calls.inputs)
+        assert "Host interactive completion contract for this turn" in next_calls.inputs[0][-1]["content"]
+        assert "Host interactive completion contract for this turn" not in next_calls.inputs[1][-1]["content"]
+        assert SECRET + "1" in dumps(next_calls.inputs[1])
+        for items, mode in zip(next_calls.inputs, (ATTACHED_MODE, ONE_SHOT_MODE), strict=True):
+            assert items[-1]["role"] == "user" and items[-1]["content"].endswith(mode)
+            system = [item["content"] for item in items if item.get("role") == "system"][-1]
+            assert CODING_COMPLETION_CONTRACT in system
+            assert "block in receive_process_messages" in system
+            assert "process_exit sequence applies only when the human explicitly ends the session" in system
+        from agent_libos.llm import executor
+        original = executor.build_system_prompt
+        head = rt.store.get_llm_replay_head(pid)
+        with monkeypatch.context() as patch:
+            patch.setattr(executor, "build_system_prompt", lambda image: original(image) + "Unexpected change.")
+            refused = rt.run_process_once(pid)
+        assert not refused["ok"] and "instruction prefix changed" in refused["error"]
+        assert len(next_calls.inputs) == 2 and rt.store.get_llm_replay_head(pid) == head
+    finally:
+        rt.close()
 
 
 @pytest.mark.parametrize("layout", ["legacy_v1", "cache_optimized_v2"])

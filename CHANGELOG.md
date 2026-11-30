@@ -13,6 +13,12 @@ release. Do not treat an entry in this section as shipped behavior.
   pairs while rejecting ordinary network access. Split Ubuntu runtime CI into
   four complete, disjoint shards per Python version to stay within the existing
   480-second process deadline.
+- Launch new coding sessions with `coding-agent:v1`. Existing stores retain
+  their registered `coding-agent:v0` definition so active processes and queued
+  TaskRuns keep their original prompt, tools, and replay bindings.
+- Recover interrupted terminal displays without changing Human delivery state.
+  Preserve parked sessions on rejected input and isolate scheduling to the
+  selected coding task and its descendants.
 
 ## 1.6.0
 

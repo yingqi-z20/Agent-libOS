@@ -245,6 +245,16 @@ class ShellCommandRule:
             raise ValueError("shell command rule argv must not contain NUL bytes")
 
 
+CURRENT_CODING_IMAGE_ID = "coding-agent:v1"
+LEGACY_CODING_IMAGE_ID = "coding-agent:v0"
+
+
+def is_coding_image(image_id: str, configured_id: str) -> bool:
+    return image_id == configured_id or (
+        configured_id == CURRENT_CODING_IMAGE_ID and image_id == LEGACY_CODING_IMAGE_ID
+    )
+
+
 @dataclass(frozen=True, config=_PYDANTIC_CONFIG)
 class RuntimeDefaults:
     local_store_target: str = "user"
@@ -254,7 +264,7 @@ class RuntimeDefaults:
     store_dsn: str | None = None
     workspace_namespace: str = "workspace"
     default_image_id: str = "base-agent:v0"
-    coding_image_id: str = "coding-agent:v0"
+    coding_image_id: str = CURRENT_CODING_IMAGE_ID
     default_human: str = "owner"
     terminal_channel: str = "terminal"
     run_until_idle_max_quanta: int | None = None
@@ -423,6 +433,8 @@ class GuiDefaults:
     snapshot_string_max_chars: int = 8_192
     sse_payload_max_bytes: int = 262_144
     agent_rating_comment_max_chars: int = 2_000
+    tui_poll_interval_s: StrictFloat = 0.65
+    tui_history_page_size: StrictInt = 8
 
 
 @dataclass(frozen=True, config=_PYDANTIC_CONFIG)
@@ -1690,10 +1702,7 @@ def _validate_mcp_config(mcp: McpDefaults) -> None:
     )
 
 
-def _validate_config(config: AgentLibOSConfig) -> None:
-    _validate_runtime_config(config.runtime)
-    _validate_data_flow_config(config.data_flow)
-    gui = config.gui
+def _validate_gui_config(gui: GuiDefaults) -> None:
     for name in (
         "event_buffer_limit",
         "request_body_max_bytes",
@@ -1707,6 +1716,8 @@ def _validate_config(config: AgentLibOSConfig) -> None:
         "snapshot_string_max_chars",
         "sse_payload_max_bytes",
         "agent_rating_comment_max_chars",
+        "tui_poll_interval_s",
+        "tui_history_page_size",
     ):
         _positive(f"gui.{name}", getattr(gui, name))
     _nonnegative("gui.scheduler_shutdown_join_timeout_s", gui.scheduler_shutdown_join_timeout_s)
@@ -1720,6 +1731,11 @@ def _validate_config(config: AgentLibOSConfig) -> None:
         gui.object_task_wait_default_timeout_s,
     )
 
+
+def _validate_config(config: AgentLibOSConfig) -> None:
+    _validate_runtime_config(config.runtime)
+    _validate_data_flow_config(config.data_flow)
+    _validate_gui_config(config.gui)
     _validate_capability_config(config.capability)
     _positive("capability.regex_pattern_max_bytes", config.capability.regex_pattern_max_bytes)
     _positive("capability.regex_token_max_bytes", config.capability.regex_token_max_bytes)

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
 
 import pytest
 
@@ -20,10 +23,72 @@ from agent_libos.models.exceptions import CapabilityDenied, HumanApprovalRequire
 from tests.support.runtime import workspace_runtime
 
 
+@pytest.mark.parametrize("view", ["tui_display", "cli_legacy_display", "tui_history", "gui_history", "tui_question"])
+def test_prepared_display_snapshot_reopens_without_reverting_delivery(tmp_path, monkeypatch, view):
+    from agent_libos import Runtime
+    from agent_libos.sdk.protected_operations import ProtectedOperation
+
+    db = tmp_path / "active.sqlite"
+    snapshot = tmp_path / "prepared.sqlite"
+    with closing(Runtime.open(db)) as runtime:
+        human = runtime.config.runtime.default_human
+        pid = runtime.process.spawn(goal="present output")
+        runtime.capability.grant(pid, f"human:{human}", [CapabilityRight.WRITE], issued_by="test")
+        runtime.human.provider.output_sink = lambda _: None
+        presenter = TuiPresentation(runtime, display_channel="terminal" if view == "cli_legacy_display" else "tui")
+        if view == "tui_question":
+            request_id = runtime.human.query(pid, human, {"type": "question", "question": "Continue?"}, blocking=False)
+            runtime.human.approve(request_id, {"approved": True, "answer": "yes"})
+        else:
+            request_id = presenter.publish(pid, "visible", DataFlowContext())
+        settled = runtime.human.get(request_id)
+        saved = []
+        original_call = ProtectedOperation.call
+
+        def take_snapshot(operation, phase, function, /, *args, **kwargs):
+            if operation.contract.name == "primitive.human.write":
+                assert not runtime.store.conn.in_transaction
+                with closing(sqlite3.connect(snapshot)) as target:
+                    runtime.store.conn.backup(target)
+                saved.append(operation.effect_id)
+            return original_call(operation, phase, function, *args, **kwargs)
+
+        monkeypatch.setattr(ProtectedOperation, "call", take_snapshot)
+        if view == "cli_legacy_display":
+            start = runtime.protected_operations.start
+
+            def legacy_display(contract, invocation, *, provider):
+                original = dict(invocation.observation)
+                del original["purpose"]
+                return start(contract, replace(invocation, canonical_args=original, observation=original), provider=provider)
+
+            monkeypatch.setattr(runtime.protected_operations, "start", legacy_display)
+        if view.endswith("_display"):
+            assert presenter.display(pid, "visible", DataFlowContext()) == "visible"
+        else:
+            kind = view.split("_")[0]
+            assert runtime.human.present_request_view(settled, presentation=kind, provider=presenter.provider)
+        assert len(saved) == 1
+
+    with closing(Runtime.open(snapshot)) as reopened:
+        assert reopened.store.get_external_effect(saved[0]) is None
+        assert reopened.human.get(request_id) == settled
+
+
+def test_unbound_prepared_output_is_refused():
+    from types import SimpleNamespace
+
+    with workspace_runtime() as (runtime, _):
+        effect = SimpleNamespace(
+            effect_id="unbound", provider_metadata={"context": {"request_kind": "output", "chars": 5}},
+            canonical_args_hash=None,
+        )
+        with pytest.raises(ValidationError, match="missing request identity"):
+            runtime.human.recover_prepared_output(effect)
+
+
 @pytest.mark.parametrize("approve", [True, False])
 def test_sealed_output_presents_its_current_release_card(tmp_path, monkeypatch, approve):
-    from contextlib import closing
-
     from agent_libos.api.tui.controller import Workbench
     from tests.runtime.test_interactive_coding import _wait
     from tests.runtime.test_tui_controller import _runtime

@@ -185,7 +185,8 @@ class TuiPresentation:
             sink = DataSink(identity=f"{resource}:{self.display_channel}", trust_identity=f"{resource}:{self.config.runtime.terminal_channel}")
             decision = self.capability.require(pid, resource, CapabilityRight.WRITE, consume=False)
             encoded = text.encode("utf-8")
-            observation = {"channel": self.display_channel, "bytes": len(encoded), "sha256": sha256(encoded).hexdigest()}
+            observation = {"channel": self.display_channel, "purpose": "terminal_display",
+                           "bytes": len(encoded), "sha256": sha256(encoded).hexdigest()}
             invocation = ProtectedOperationInvocation(
                 pid=pid, actor=pid, target=resource, decisions=(decision,),
                 canonical_args=observation, observation=observation,

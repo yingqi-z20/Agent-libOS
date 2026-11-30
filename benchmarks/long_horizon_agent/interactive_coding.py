@@ -19,7 +19,9 @@ from agent_libos.api.tui.history import History
 from agent_libos.llm.interactive import waiting_for_input
 from agent_libos.models import EventType
 from agent_libos.substrate import LocalResourceProviderSubstrate
-from benchmarks.long_horizon_agent.coding_workspace import CHECK, SOURCE_PATH, TERMINAL, prepare, trial_config, verify
+from benchmarks.long_horizon_agent.coding_workspace import (
+    CHECK, SOURCE_PATH, TERMINAL, discover_test_ids, prepare, trial_config, verify,
+)
 from benchmarks.long_horizon_agent.runner import _llm_error_categories, _preflight_host_oracle
 from benchmarks.prompt_cache_evidence import collect_prompt_cache_call_evidence
 
@@ -71,7 +73,6 @@ async def _exercise(root, project, runtime, bench, started):
     app = WorkbenchApp(bench, language="zh")
     report = {"passed": False, "turns": [], "stop": "wall_clock_limit", "checks": {}}
     checks = report["checks"]
-    before_tests = {}
     first_patch = ""
     first_source = b""
     session = bench.history.active_session().id
@@ -79,6 +80,7 @@ async def _exercise(root, project, runtime, bench, started):
         await app.refresh_view()
         composer = app.composer
         for number, text in enumerate((FIRST, SECOND), 1):
+            before_ids = await asyncio.to_thread(discover_test_ids, project)
             composer.focus()
             composer.post_message(events.Paste(text))
             await pilot.press("enter")
@@ -135,7 +137,7 @@ async def _exercise(root, project, runtime, bench, started):
             checks[f"turn_{number}_verified"] = detail["green_after_last_edit"]
             detail["reply"] = next((item["text"] for item in snap["items"] if item["kind"] == "assistant"
                                     and item["id"] == detail["output_request"]), None)
-            observed = await asyncio.to_thread(verify, project, rows, before_tests or None)
+            observed = await asyncio.to_thread(verify, project, rows, before_ids)
             checks[f"turn_{number}_behavior"] = observed["independent_behavior"] and observed["preserved_user_bytes"]
             patch = await app.call(bench.diff, "turn", turn.id)
             detail["patch_sha256"] = sha256(patch.encode()).hexdigest()
@@ -143,7 +145,6 @@ async def _exercise(root, project, runtime, bench, started):
                 checks["reproduced_before_edit"] = observed["failed_before_edit"]
                 first_patch = patch
                 first_source = (project / SOURCE_PATH).read_bytes()
-                before_tests = {str(p.relative_to(project)): p.read_text() for p in (project / "tests").rglob("*.py")}
             else:
                 first = report["turns"][0]
                 checks["same_pid"] = first["pid"] == turn.pid

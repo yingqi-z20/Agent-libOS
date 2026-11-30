@@ -10,10 +10,11 @@ from itertools import islice
 from typing import Any, Iterable, Iterator
 from urllib.parse import quote
 
+from agent_libos.capability.lease import requires_reusable_capability
 from agent_libos.capability.manager import CapabilityManager
 from agent_libos.capability.rules import AUTHORITY_RULES_KEY
 from agent_libos.config import DEFAULT_CONFIG, AgentLibOSConfig
-from agent_libos.models.exceptions import CapabilityDenied, HumanApprovalRequired, NotFound, ValidationError
+from agent_libos.models.exceptions import CapabilityDenied, FileReadLimitExceeded, HumanApprovalRequired, NotFound, ValidationError
 from agent_libos.models import (
     AuthorityRisk,
     Capability,
@@ -50,6 +51,7 @@ _RUNTIME_DEFAULTS = DEFAULT_CONFIG.runtime
 _TOOL_DEFAULTS = DEFAULT_CONFIG.tools
 _RESOURCE_SEGMENT_SAFE = "-._~"
 _DIRECTORY_STATE_OBSERVATION_BYTES = 512
+_DIRECTORY_ENTRY_PREFLIGHT_BYTES = 512
 
 _FileLabelPathLocks = HierarchicalPathLock
 
@@ -69,6 +71,7 @@ class FileBytesReadResult:
     content: bytes
     bytes_read: int
     truncated: bool
+    owner_executable: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -413,6 +416,8 @@ class FilesystemAdapter:
         path: str | os.PathLike[str],
         max_bytes: int = _TOOL_DEFAULTS.filesystem_read_max_bytes,
         cwd: str | os.PathLike[str] | None = None,
+        *,
+        require_complete: bool = False,
     ) -> FileBytesReadResult:
         max_bytes = self._bounded_positive_int(
             max_bytes,
@@ -421,6 +426,9 @@ class FilesystemAdapter:
         )
         target, relative = self._resolve(path, cwd=cwd)
         resource = self.resource_for(relative)
+        read_options = {"max_bytes": max_bytes}
+        if require_complete:
+            read_options["require_complete"] = True
         decision, authority_context = self._require_read_operation(
             pid=pid,
             resource=resource,
@@ -429,9 +437,9 @@ class FilesystemAdapter:
             primitive="runtime.filesystem.read_bytes",
             operation="read_bytes",
             question=f"Allow this process to read {relative}?",
-            extra_context={"max_bytes": max_bytes},
+            extra_context=read_options,
         )
-        effect_context = {"path": relative, "resource": resource, "max_bytes": max_bytes}
+        effect_context = {"path": relative, "resource": resource, **read_options}
         with ExitStack() as stack:
             stack.enter_context(self._file_label_io_lock.hold(relative))
             read_context, read_binding_state = self._data_flow().file_snapshot(relative)
@@ -456,30 +464,24 @@ class FilesystemAdapter:
             target_state = protected.call(
                 ProviderPhase("state", information_flow=True), self.provider.state, target
             )
+            rejection = None
             if not target_state.exists:
-                error = NotFound(f"file does not exist: {relative}")
+                rejection = NotFound(f"file does not exist: {relative}")
+            elif target_state.kind != "file":
+                rejection = CapabilityDenied(f"path is not a file: {relative}")
+            elif require_complete and target_state.size_bytes is not None and target_state.size_bytes > max_bytes:
+                rejection = FileReadLimitExceeded("file exceeds the Host read limit")
+            if rejection is not None:
                 self._complete_state_rejection(
                     protected,
                     pid=pid,
                     target=resource,
                     audit_action="primitive.filesystem.read_bytes.rejected",
                     context=effect_context,
-                    error=error,
+                    error=rejection,
                     resource_source="primitive.filesystem.read_bytes",
                 )
-                raise error
-            if target_state.kind != "file":
-                error = CapabilityDenied(f"path is not a file: {relative}")
-                self._complete_state_rejection(
-                    protected,
-                    pid=pid,
-                    target=resource,
-                    audit_action="primitive.filesystem.read_bytes.rejected",
-                    context=effect_context,
-                    error=error,
-                    resource_source="primitive.filesystem.read_bytes",
-                )
-                raise error
+                raise rejection
             raw = protected.call(
                 ProviderPhase("read", information_flow=True),
                 self._provider_read_bytes,
@@ -496,8 +498,10 @@ class FilesystemAdapter:
                 raise CapabilityDenied("filesystem label binding changed during read")
             truncated = self._is_truncated_read(target_state.size_bytes, len(raw), max_bytes)
             selected = raw[:max_bytes]
+            owner_executable = getattr(target_state, "owner_executable", None)
             result = FileBytesReadResult(
-                path=relative, content=selected, bytes_read=len(selected), truncated=truncated
+                path=relative, content=selected, bytes_read=len(selected), truncated=truncated,
+                owner_executable=owner_executable if isinstance(owner_executable, bool) else None,
             )
             result_payload = {"bytes_read": len(selected), "truncated": truncated}
             completed = protected.complete(
@@ -519,6 +523,8 @@ class FilesystemAdapter:
                     context=effect_context,
                 ),
             )
+            if require_complete and truncated:
+                raise FileReadLimitExceeded("file exceeds the Host read limit")
             return completed
 
     def write_text(
@@ -2003,7 +2009,12 @@ class FilesystemAdapter:
         # Directory entry names and timestamps are only known after reading the
         # directory. Reserve a conservative per-entry envelope first so tight
         # information-flow budgets fail closed before metadata is observed.
-        return max(1, (limit + 1) * 512)
+        return max(1, (limit + 1) * _DIRECTORY_ENTRY_PREFLIGHT_BYTES)
+
+    @staticmethod
+    def affordable_directory_entries(remaining_bytes: int) -> int:
+        """Largest listing limit whose metadata preflight fits the byte budget."""
+        return max(0, remaining_bytes // _DIRECTORY_ENTRY_PREFLIGHT_BYTES - 1)
 
     def _missing_parent_paths(self, normalized_path: str) -> list[str]:
         parts = [part for part in str(normalized_path).split("/") if part]
@@ -2186,7 +2197,7 @@ class FilesystemAdapter:
                 ),
                 authority_context,
             )
-        if decision.policy == CapabilityManager.ALWAYS_DENY:
+        if decision.policy == CapabilityManager.ALWAYS_DENY or requires_reusable_capability():
             return (
                 self.capabilities.require(
                     pid,

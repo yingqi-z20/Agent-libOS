@@ -13,6 +13,42 @@ from tests.providers.test_interactive_coding_entrypoints import ReplyAndWait
 from tests.providers.test_tui_workbench import _until, _workbench
 
 
+@pytest.mark.parametrize("restrict_before_capture", [True, False])
+def test_cli_history_goal_requires_current_model_clearance(tmp_path, restrict_before_capture):
+    from agent_libos import Runtime
+    from agent_libos.api.cli_coding_turns import CliCodingTurns
+    from agent_libos.api.interactive_coding import restart_coding
+    from agent_libos.models import ObjectOwnerKind
+    from agent_libos.substrate import LocalResourceProviderSubstrate
+
+    with closing(Runtime.open("local", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="prior request")
+        profile = rt.process.get(pid).llm_profile_id
+        admin = rt.process.spawn(goal="configure model clearance", capabilities=[
+            {"resource": rt.config.data_flow.registry_resource, "rights": ["admin"]}])
+
+        def restrict():
+            rt.data_flow.register_sink_trust(SinkTrustRule(
+                pattern=f"llm:{profile}", trust_level=SinkTrustLevel.TRUSTED, max_sensitivity="public",
+                identity_sha256=rt.llms.profile_identity_sha256(profile),
+            ), actor=admin, replace=True)
+
+        with closing(CliCodingTurns(rt, ":memory:", "owner", "human")) as journal:
+            if restrict_before_capture:
+                restrict()
+            journal.observe(pid)
+            held = rt.store.list_object_oids_owned_by(ObjectOwnerKind.RUNTIME, journal._goal_owner)
+            assert len(held) == (0 if restrict_before_capture else 1)
+            if not restrict_before_capture:
+                restrict()
+            rt.process.cancel(pid, "previous work stopped")
+            fresh = restart_coding(rt, pid, "next task", "owner", "human")
+            journal.observe(fresh)
+            roots = rt.process.get(fresh).memory_view.roots
+            assert [rt.memory.get_object(fresh, root).payload for root in roots] == [{"text": "next task"}]
+            assert rt.store.list_audit(actor=admin, target=f"llm:{profile}", action="data_flow.sink_trust.register")
+
+
 @pytest.mark.parametrize("limited", ["workspace", "file", "git"])
 def test_cli_observation_preserves_finite_read_grants(tmp_path, limited):
     from agent_libos import Runtime

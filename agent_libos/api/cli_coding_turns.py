@@ -5,13 +5,16 @@ from __future__ import annotations
 from functools import partial
 from pathlib import Path
 from threading import RLock
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 from agent_libos.capability.lease import reusable_capabilities_only
 from agent_libos.human.terminal import terminal_safe_text
 from agent_libos.llm.interactive import coding_root, waiting_for_input
-from agent_libos.models import ObjectRight, ProcessStatus
-from agent_libos.models.exceptions import LibOSError
+from agent_libos.models import (
+    AgentProcess, DataFlowContext, DataFlowOutcome, DataSink, ObjectOwnerKind, ObjectRight, ObjectType,
+    ProcessMessage, ProcessStatus, Provenance,
+)
+from agent_libos.models.exceptions import LibOSError, ValidationError
 from agent_libos.utils.ids import new_id
 from .tui.errors import WorkbenchInputError
 from .tui.history import History, Turn, index_fingerprint
@@ -19,7 +22,7 @@ from .tui.presentation import TuiPresentation
 from .tui.tool_feedback import ToolFeedback
 from .tui.turn_context import add_history, user_flow
 from .tui.turn_evidence import TurnEvidence
-from .tui.workspace import Snapshot, capture_snapshot, turn_diff
+from .tui.workspace import LabeledText, Snapshot, capture_snapshot, turn_diff
 
 if TYPE_CHECKING:
     from agent_libos import Runtime
@@ -33,9 +36,11 @@ class CliCodingTurns:
         self._channel = channel
         self._get_operation = runtime.uow.evidence.get_operation
         self._get_process = runtime.process.get
+        self._transaction = runtime.uow.transaction
         self._manifest = runtime.authority_manifests.get_for_process
         self._coding_image = runtime.config.runtime.coding_image_id
         self._snapshot = partial(capture_snapshot, runtime)
+        self._has_limit = runtime.resources.has_limit
         self._require = runtime.capability.require
         self._root = runtime.filesystem.resource_for(".")
         self._git = runtime.git.repository_resource
@@ -47,6 +52,10 @@ class CliCodingTurns:
         self._carry_history = partial(add_history, runtime)
         self._retain = runtime.config.llm.persist_full_io
         self._live_turns: set[str] = set()
+        self._goal_owner = new_id("cli_transcript")
+        self._goal_snapshots: dict[str, tuple[str, DataFlowContext]] = {}
+        self._profile_identity = runtime.llms.profile_identity_sha256
+        self._classify = runtime.data_flow.classify_egress_snapshot
         self.guard = RLock()
         self.history = History(runtime.workspace_root, db, config=runtime.config,
                                index_scope=index_fingerprint("cli", human, channel))
@@ -61,16 +70,25 @@ class CliCodingTurns:
         self.selected: str | None = None
 
     def close(self) -> None:
-        self.feedback.close()
-        self.history.close()
+        try:
+            self.feedback.close()
+        finally:
+            self.history.close()
+            self._memory.release_owner(ObjectOwnerKind.RUNTIME, self._goal_owner, actor="cli.host",
+                                       reason="cli transcript closed")
+            self._goal_snapshots.clear()
 
     def _owner(self, pid: str, instant: str) -> Turn | None:
         if self.selected == pid and self.session_id:
             return self.history.turn_at(self.session_id, pid, instant)
         return None
 
-    def _capture(self, pid: str, before: Snapshot | None = None) -> Snapshot | None:
+    def _capture(self, turn: Turn, before: Snapshot | None = None) -> Snapshot | None:
+        pid = turn.pid
         try:
+            if self._has_limit(pid, "max_external_read_bytes"):
+                self.history.add_ref(turn.id, "snapshot_skipped", "finite_read_budget")
+                return None
             with reusable_capabilities_only():
                 for resource in (self._root, self._git):
                     decision = self._require(pid, resource, "read", consume=False)
@@ -79,6 +97,51 @@ class CliCodingTurns:
                 return self._snapshot(pid, baseline=before)
         except (LibOSError, OSError):
             return None
+
+    def _patch(self, turn: Turn) -> LabeledText:
+        before = self.before.get(turn.id)
+        after = self._capture(turn, before) if before is not None else None
+        if ("snapshot_skipped", "finite_read_budget") in self.history.refs(turn.id):
+            return LabeledText("[turn baseline unavailable: finite external read budget]", DataFlowContext())
+        return turn_diff(before, after)
+
+    def _goal(self, pid: str, oid: str) -> tuple[str, DataFlowContext] | None:
+        try:
+            handle = self._memory.handle_for_oid(pid, oid, required_rights={ObjectRight.READ.value})
+            obj = self._memory.get_object(pid, handle)
+        except LibOSError:
+            return None
+        if isinstance(obj.payload, dict) and isinstance(obj.payload.get("text"), str):
+            return obj.payload["text"], self._object_flow(obj)
+        return None
+
+    def _remember_goal(self, process: AgentProcess) -> None:
+        """Keep an authorized immutable launch input for the lifetime of this attachment."""
+        oid = process.goal_oid
+        if not oid or oid in self._goal_snapshots or process.status in _TERMINAL:
+            return
+        try:
+            with reusable_capabilities_only(), self._memory.ownership_locked(), self._transaction():
+                handle = self._memory.handle_for_oid(process.pid, oid, required_rights={ObjectRight.READ.value})
+                obj = self._memory.get_object(process.pid, handle)
+                # A host-supplied handle can refer to arbitrary source material
+                # with an independent lifetime. Retain only the literal launch goal.
+                if (obj.type != ObjectType.GOAL or not obj.immutable or obj.owner_id != process.pid
+                        or obj.provenance.created_from_action != "process.goal" or obj.provenance.parent_oids
+                        or not isinstance(obj.payload, dict) or not isinstance(obj.payload.get("text"), str)):
+                    return
+                sink = DataSink(f"llm:{process.llm_profile_id}", self._profile_identity(process.llm_profile_id))
+                if self._classify(sink=sink, context=self._object_flow(obj)) != DataFlowOutcome.ALLOW:
+                    return
+                copy = self._memory.create_object(
+                    process.pid, ObjectType.MESSAGE, {"text": obj.payload["text"]}, metadata=obj.metadata,
+                    provenance=Provenance(created_from_action="cli.goal_history", parent_oids=[oid]),
+                    owner_kind=ObjectOwnerKind.RUNTIME, owner_id=self._goal_owner,
+                )
+                snapshot = self._memory.get_object(process.pid, copy)
+                self._goal_snapshots[oid] = obj.payload["text"], self._object_flow(snapshot)
+        except LibOSError:
+            return
 
     def _context(self, session_id: str, recipient_turn: str):
         for turn in reversed(self.history.turns(session_id)):
@@ -97,28 +160,27 @@ class CliCodingTurns:
                         if output := self.display.history_output(turn.pid, key):
                             records.append((req.created_at, "assistant", key, *output))
                 elif kind == "goal":
-                    try:
-                        handle = self._memory.handle_for_oid(turn.pid, key, required_rights={ObjectRight.READ.value})
-                        obj = self._memory.get_object(turn.pid, handle)
-                    except LibOSError:
-                        continue
-                    if isinstance(obj.payload, dict) and isinstance(obj.payload.get("text"), str):
-                        records.append((turn.created_at, "user", key, obj.payload["text"], self._object_flow(obj)))
+                    goal = self._goal(turn.pid, key)
+                    if not goal and self._get_process(turn.pid).status in _TERMINAL:
+                        goal = self._goal_snapshots.get(key)
+                    if goal:
+                        records.append((turn.created_at, "user", key, *goal))
             for _, role, key, text, flow in sorted(records, key=lambda r: r[0], reverse=True):
                 yield role, key, text, flow
 
-    def _start(self, pid: str, *, baseline: bool) -> Turn:
+    def _start(self, pid: str, *, baseline: bool, pending_input: tuple[str, str] | None = None) -> Turn:
         p = self._get_process(pid)
         previous = self.history.boundary_turn(self.session_id, latest=True)
         turn = self.history.start_turn(self.session_id, new_id("turn"), p.llm_profile_id, kind="cli")
-        self.history.bind_pid(turn.id, pid)
+        self.history.bind_pid(turn.id, pid, pending_input=pending_input)
         if p.goal_oid and (not previous or previous.pid != pid):
             self.history.add_ref(turn.id, "goal", p.goal_oid)
         if previous and (previous.pid != pid or previous.id not in self._live_turns):
             self._carry_history(pid, p.llm_profile_id, self._context(self.session_id, turn.id))
         self._live_turns.add(turn.id)
-        self.before[turn.id] = self._capture(pid) if baseline else None
-        return self.history.get_turn(turn.id)
+        bound = self.history.get_turn(turn.id)
+        self.before[turn.id] = self._capture(bound) if baseline else None
+        return bound
 
     def observe(self, pid: str) -> Turn | None:
         with self.guard:
@@ -126,8 +188,10 @@ class CliCodingTurns:
             if not coding_root(p, self._coding_image):
                 self.selected = None
                 return None
+            if self.selected != pid:
+                self._remember_goal(p)
             self.selected = pid
-            turn = self.history.latest_for_pid(pid)
+            turn = self.history.latest_for_pid(pid, skip_not_started=True)
             if turn is None:
                 manifest = self._manifest(pid)
                 previous = (self.history.latest_for_pid(manifest.metadata.get("previous_pid"))
@@ -135,6 +199,10 @@ class CliCodingTurns:
                 self.session_id = previous.session_id if previous else self.history.new_session(p.llm_profile_id).id
                 turn = self._start(pid, baseline=not p.resource_usage.llm_calls and p.status not in _TERMINAL)
             self.session_id = turn.session_id
+            if turn.status == "unknown":
+                if not self._recover_input(turn):
+                    return turn
+                turn = self.history.get_turn(turn.id)
             if turn.status == "awaiting_input" or turn.status in {s.value for s in _TERMINAL}:
                 return turn
             if p.status in _TERMINAL:
@@ -144,22 +212,53 @@ class CliCodingTurns:
                 if not refs:
                     return turn
                 status = "awaiting_input"
-            before = self.before.get(turn.id)
-            patch = turn_diff(before, self._capture(pid, before) if before is not None else None)
+            patch = self._patch(turn)
             self.history.save_patch(turn.id, patch.text, patch.flow)
             self.history.seal_turn(turn.id, status, refs + self.evidence.freeze(turn, [pid]))
             self.before.pop(turn.id, None)
             return self.history.get_turn(turn.id)
 
-    def send(self, pid: str, body: str, **kwargs):
+    def _confirm_input(self, turn: Turn, message: ProcessMessage) -> None:
+        self.history.seal_turn(turn.id, "running", [("user", message.message_id), ("input_at", message.created_at)])
+
+    def _recover_input(self, turn: Turn) -> bool:
+        refs = dict(self.history.refs(turn.id))
+        correlation = refs.get("delivery")
+        if not correlation:
+            return False
+        found = self._messages.list(turn.pid, include_acked=True, correlation_id=correlation,
+                                    sender=f"human:{self._human}", channel=self._channel, limit=2)
+        if (len(found) != 1 or found[0].created_at < turn.created_at
+                or refs.get("input_hash") != index_fingerprint(correlation, found[0].body)):
+            return False
+        self._confirm_input(turn, found[0])
+        return True
+
+    def send(self, pid: str, body: str, **kwargs: Any) -> ProcessMessage:
         with self.guard:
+            try:
+                self._messages.validate_body(body)
+            except ValidationError as exc:
+                raise WorkbenchInputError("Message exceeds the configured length limit.") from exc
             turn = self.observe(pid)
+            if turn and turn.status == "unknown":
+                raise WorkbenchInputError("Prior input delivery is unconfirmed. Review the turn before restarting.")
             if turn and turn.status == "awaiting_input":
                 p = self._get_process(pid)
                 if (not waiting_for_input(p, self._human, self._channel)
                         or ("wait_generation", str(p.state_generation)) not in self.history.refs(turn.id)):
                     raise WorkbenchInputError("The recorded input wait changed. Review the process before restarting.")
-                turn = self._start(pid, baseline=True)
+                correlation = kwargs.get("correlation_id") or new_id("cli_input")
+                kwargs["correlation_id"] = correlation
+                turn = self._start(pid, baseline=True, pending_input=(correlation, index_fingerprint(correlation, body)))
+                try:
+                    message = self._send(pid, body, **kwargs)
+                except ValidationError as exc:
+                    self.history.finish(turn.id, "not_started")
+                    self.before.pop(turn.id, None)
+                    raise WorkbenchInputError("The message was rejected before delivery.") from exc
+                self._confirm_input(turn, message)
+                return message
             message = self._send(pid, body, **kwargs)
             if turn:
                 self.history.add_ref(turn.id, "user", message.message_id)
@@ -183,8 +282,7 @@ class CliCodingTurns:
             turn = turns[int(number) - 1]
         patch = self.history.load_patch(turn.id)
         if patch is None and turn.id in self.before:
-            before = self.before[turn.id]
-            result = turn_diff(before, self._capture(pid, before) if before else None)
+            result = self._patch(turn)
             patch = result.text, result.flow
         lines = []
         if patch:

@@ -47,8 +47,8 @@ class Composer(TextArea):
             event.stop()
             self.post_message(self.Send())
         elif event.character == "@":
-            row, column = self.cursor_location
-            if accepts_mention_after(self.document[row][column - 1] if column else ""):
+            prefix = self.document.get_text_range((0, 0), self.cursor_location)
+            if accepts_mention_after(prefix):
                 event.prevent_default()
                 event.stop()
                 self.post_message(self.Attach())
@@ -103,7 +103,11 @@ class Activity(Collapsible):
     async def load_details(self) -> None:
         for step in self.steps:
             if step.get("has_detail") and step["id"] not in self.results:
-                value = await self.app.call(self.app.controller.tool_detail, step["id"])
+                try:
+                    value = await self.app.call(self.app.controller.tool_detail, step["id"])
+                except Exception:
+                    # Project trust or the underlying result may have changed since the snapshot.
+                    value = "Tool result unavailable"
                 if self.collapsed or not self.is_mounted:
                     return
                 status, separator, body = value.partition("\n")
@@ -302,7 +306,7 @@ class WorkbenchApp(App[None]):
         self.composer.focus()
         self.default_screen_ready = True
         self.poll()
-        self.set_interval(0.65, self.poll)
+        self.set_interval(self.controller.config.gui.tui_poll_interval_s, self.poll)
 
     def on_unmount(self) -> None:
         self.backend_pool.shutdown(wait=True, cancel_futures=True)

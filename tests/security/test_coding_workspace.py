@@ -6,11 +6,12 @@ from pathlib import Path
 import pytest
 
 from agent_libos import Runtime
-from agent_libos.models import EventType, ObjectMetadata, ObjectType, ResourceBudget
+from agent_libos.models import EventType, ObjectMetadata, ObjectType, ResourceBudget, SinkTrustRule
 from agent_libos.models.exceptions import CapabilityDenied, ValidationError
 from agent_libos.skills import get_builtin_skill_catalog
 from agent_libos.substrate import LocalResourceProviderSubstrate
-from agent_libos.tools.builtin.coding import GlobArgs, GrepArgs
+from agent_libos.tools.base import ToolContext
+from agent_libos.tools.builtin.coding import GlobArgs, GrepArgs, ReadFileLinesTool, ReadLinesArgs
 from agent_libos.tools.coding_workspace import SourceError, WorkspaceSearch, edit_source, read_source
 
 
@@ -20,7 +21,7 @@ def work(tmp_path: Path):
     root.mkdir()
     runtime = Runtime.open(":memory:", substrate=LocalResourceProviderSubstrate(root), module_manifests=())
     try:
-        pid = runtime.process.spawn(image="coding-agent:v0", goal="Repair source")
+        pid = runtime.process.spawn(image=runtime.config.runtime.coding_image_id, goal="Repair source")
         cap = runtime.filesystem.grant_workspace(pid, ["read", "write"], issued_by="host")
         yield root, runtime, pid, cap
     finally:
@@ -75,11 +76,121 @@ def test_file_globs_match_the_filename_instead_of_propagating_directory_matches(
     assert found(GrepArgs(pattern="needle", include="*.py"), grep=True) == expected
     assert found(GlobArgs(pattern="!top.py")) == ["!top.py"]
     assert found(GlobArgs(pattern="data.py/**")) == ["data.py/README.md", "data.py/module.py"]
+    assert found(GlobArgs(pattern="./**/*.py")) == expected
+    assert found(GrepArgs(pattern="needle", include="./*.py"), grep=True) == ["!top.py"]
+
+
+def test_explicitly_ignored_root_and_malformed_sibling_report_partial_coverage(work):
+    root, runtime, pid, _ = work
+    (root / ".gitignore").write_text("generated/\n")
+    (root / "generated").mkdir()
+    (root / "vendor").mkdir()
+    (root / "vendor/.gitignore").write_text("[z-a]\n")
+    (root / "app.py").write_text("needle")
+    excluded = WorkspaceSearch(runtime, pid, ".", GlobArgs(pattern="*", path="generated"), grep=False).run()
+    assert excluded == {"matches": [], "incomplete": True, "cursor": None, "reasons": ["search root is ignored"]}
+    result = WorkspaceSearch(runtime, pid, ".", GrepArgs(pattern="needle", include="*.py"), grep=True).run()
+    assert [hit["path"] for hit in result["matches"]] == ["app.py"]
+    assert result["incomplete"] and result["reasons"]
+
+
+def test_compound_search_skips_ask_policy_without_enqueuing_an_approval(work):
+    root, runtime, pid, grant = work
+    (root / "app.py").write_text("test")
+    runtime.capability.revoke(grant.cap_id, require_authority=False)
+    resource = runtime.filesystem.workspace_resource()
+    runtime.capability.set_permission_policy(pid, resource, ["read"], "ask_each_time", issued_by="host")
+    result = WorkspaceSearch(runtime, pid, ".", GlobArgs(pattern="**/*.py"), grep=False).run()
+    assert result["matches"] == [] and result["incomplete"]
+    assert not runtime.human.pending()
+    assert not runtime.store.list_audit(actor=pid, action="primitive.filesystem.read_directory")
+    assert any(row.decision["allowed"] is False for row in
+               runtime.store.list_audit(actor=pid, action="capability.authorize"))
+    assert not any(event.type == EventType.EXTERNAL_READ for event in runtime.events.list())
+
+
+def test_compound_search_leaves_one_time_approval_for_single_path_read(work):
+    root, runtime, pid, grant = work
+    (root / "app.py").write_text("ok")
+    runtime.capability.revoke(grant.cap_id, require_authority=False)
+    lease = runtime.capability.set_permission_policy(
+        pid, runtime.filesystem.workspace_resource(), ["read"], "allow_once", issued_by="host")
+    result = WorkspaceSearch(runtime, pid, ".", GrepArgs(pattern="ok"), grep=True).run()
+    assert result["incomplete"] and result["matches"] == []
+    assert runtime.capability.inspect(lease.cap_id)["uses_remaining"] == 1
+    assert not any(event.type == EventType.EXTERNAL_READ for event in runtime.events.list())
+    assert runtime.filesystem.read_bytes(pid, "app.py").content == b"ok"
+    assert runtime.capability.inspect(lease.cap_id)["uses_remaining"] == 0
+
+
+def test_search_and_versioned_edits_fit_remaining_budget(work):
+    root, runtime, _, _ = work
+    path = root / "app.py"
+    path.write_bytes(b"one\ntwo\n")
+    pid = runtime.process.spawn(image="coding-agent:v0", goal="Read small files",
+                                resource_budget=ResourceBudget(max_external_read_bytes=64 * 1024))
+    runtime.filesystem.grant_workspace(pid, ["read", "write"], issued_by="host")
+    result = WorkspaceSearch(runtime, pid, ".", GrepArgs(pattern="one", limit=1), grep=True).run()
+    assert [hit["path"] for hit in result["matches"]] == ["app.py"]
+    ctx = ToolContext(runtime=runtime, pid=pid, call_id="read", trace_id="test")
+    observed = ReadFileLinesTool().run(ReadLinesArgs(path="app.py", count=1), ctx)
+    assert observed["lines"][0]["text"] == "one\n"
+    edit_source(runtime, pid, ".", "app.py", observed["content_sha256"], "one", "three")
+    assert path.read_bytes() == b"three\ntwo\n"
+    assert not runtime.store.list_audit(actor=pid, action="resource.preflight_denied")
+
+    small = runtime.process.spawn(goal="Read one byte", resource_budget=ResourceBudget(max_external_read_bytes=1))
+    runtime.filesystem.grant_workspace(small, ["read", "write"], issued_by="host")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(SourceError, match="remaining external read budget"):
+        edit_source(runtime, small, ".", "app.py", digest, "three", "four")
+    assert path.read_bytes() == b"three\ntwo\n"
+    partial = WorkspaceSearch(runtime, small, ".", GlobArgs(pattern="*"), grep=False).run()
+    assert partial["incomplete"] and "external read budget" in partial["reasons"]
+
+    for n in range(5):
+        (root / f"module-{n}.py").touch()
+    limited = runtime.process.spawn(goal="Bounded listing", resource_budget=ResourceBudget(max_external_read_bytes=2048))
+    runtime.filesystem.grant_workspace(limited, ["read"], issued_by="host")
+    partial = WorkspaceSearch(runtime, limited, ".", GlobArgs(pattern="*.py"), grep=False).run()
+    assert 0 < len(partial["matches"]) <= 3
+    assert partial["incomplete"] and "external read budget" in partial["reasons"]
+
+
+def test_lf_numbering_and_diff_cover_the_exact_merged_line(work):
+    root, runtime, pid, _ = work
+    path = root / "notes"
+    before = "a\fb\r\nleft old\nright\nend\n"
+    path.write_bytes(before.encode())
+    source = read_source(runtime.filesystem, pid, path.name, ".", 1000)
+    assert source.window(2, 1)[0] == ["left old\n"]
+    result = WorkspaceSearch(runtime, pid, ".", GrepArgs(pattern="old"), grep=True).run()
+    assert result["matches"][0]["line"] == 2
+    edited = edit_source(runtime, pid, ".", path.name, source.sha256, " old\n", "")
+    assert edited["diff"].split("@@\n")[1] == "-left old\n-right\n+leftright\n"
+    with pytest.raises(SourceError, match="UTF-8"):
+        edit_source(runtime, pid, ".", path.name, edited["content_sha256"], "end", chr(0xD800))
+    assert path.read_bytes() == before.replace(" old\n", "").encode()
+
+
+def test_line_paging_preserves_preview_when_only_the_page_budget_is_short(work):
+    root, runtime, pid, _ = work
+    path = root / "many"
+    row = "x" * 398 + "\n"
+    path.write_text(row * 81)
+    ctx = ToolContext(runtime=runtime, pid=pid, call_id="rows", trace_id="test")
+    tool = ReadFileLinesTool()
+    page = tool.run(ReadLinesArgs(path=path.name, count=81), ctx)
+    assert page["next_line"] == 81
+    assert all(line["text"] == row and not line["truncated"] for line in page["lines"])
+    final = tool.run(ReadLinesArgs(path=path.name, start_line=page["next_line"]), ctx)
+    assert final["lines"] == [{"line": 81, "text": row, "truncated": False}]
+    assert final["next_line"] is None
 
 
 def test_automatic_guidance_respects_remaining_read_budget(work):
     root, runtime, _, _ = work
-    pid = runtime.process.spawn(image="coding-agent:v0", goal="Read guidance",
+    pid = runtime.process.spawn(image=runtime.config.runtime.coding_image_id, goal="Read guidance",
                                 resource_budget=ResourceBudget(max_external_read_bytes=64))
     runtime.filesystem.grant_workspace(pid, ["read"], issued_by="host")
     assert not runtime.coding_guidance.root(pid)  # AGENTS.md is absent.
@@ -113,6 +224,128 @@ def test_automatic_guidance_preserves_the_requested_finite_read(work):
     assert runtime.capability.inspect(lease.cap_id)["uses_remaining"] == 0
     assert runtime.store.list_audit(actor=pid, action="primitive.filesystem.read_bytes")
     assert any(event.type == EventType.EXTERNAL_READ for event in runtime.events.list())
+
+
+def test_optional_guidance_rechecks_sink_and_manifest_before_read(work):
+    root, runtime, pid, _ = work
+    (root / "AGENTS.md").write_bytes(b"Use checks.")
+    sink = f"llm:{runtime.config.llm.default_profile_id}"
+    runtime.capability.grant(pid, runtime.config.data_flow.registry_resource, ["admin"], issued_by="host")
+
+    def trust(max_sensitivity):
+        runtime.register_sink_trust(
+            SinkTrustRule(pattern=sink, trust_level="trusted", max_sensitivity=max_sensitivity, tenants=("demo",),
+                          identity_sha256=runtime.llms.profile_identity_sha256(runtime.config.llm.default_profile_id)),
+            actor=pid, replace=True,
+        )
+
+    def label(path, **metadata):
+        source = runtime.memory.create_object(pid, ObjectType.EVIDENCE, {}, metadata=ObjectMetadata(**metadata))
+        runtime.data_flow.bind_written_file_digest(
+            pid=pid, normalized_path=path, content_sha256=hashlib.sha256(b"Use checks.").hexdigest(),
+            context=runtime.data_flow.context_from_source_oids(pid, [source.oid]),
+        )
+
+    trust("normal")
+    label("AGENTS.md", sensitivity="secret")
+    for _ in range(2):
+        assert not runtime.coding_guidance.root(pid)
+    assert runtime.process.get(pid).resource_usage.external_read_bytes == 0
+    assert not runtime.store.list_audit(actor=pid, action="primitive.filesystem.read_bytes")
+
+    trust("secret")
+    assert runtime.coding_guidance.root(pid)
+    assert not runtime.coding_guidance.root(pid)
+    (root / "pkg").mkdir()
+    (root / "pkg/AGENTS.md").write_bytes(b"Use checks.")
+    label("pkg/AGENTS.md", sensitivity="secret", tenant="demo")
+    assert not runtime.coding_guidance.target(pid, "pkg/task.py", cwd=".")
+    assert runtime.process.get(pid).resource_usage.external_read_bytes == len(b"Use checks.")
+
+
+def test_guidance_skips_unaffordable_content_and_retries_with_room(work):
+    root, runtime, _, _ = work
+    pid = runtime.process.spawn(image=runtime.config.runtime.coding_image_id, goal="Read the guide",
+                                resource_budget=ResourceBudget(max_external_read_bytes=8))
+    runtime.filesystem.grant_workspace(pid, ["read"], issued_by="host")
+    (root / "AGENTS.md").write_bytes(b"Use the build.")
+    assert not runtime.coding_guidance.root(pid)
+    assert runtime.process.get(pid).resource_usage.external_read_bytes == 0
+    assert runtime.store.list_audit(actor=pid, action="primitive.filesystem.read_bytes.rejected")
+    proc = runtime.process.get(pid)
+    runtime.store.patch_process(pid, {"resource_budget": ResourceBudget(max_external_read_bytes=32)},
+                                expected_revision=proc.revision)
+    assert runtime.coding_guidance.root(pid)
+    assert runtime.process.get(pid).resource_usage.external_read_bytes == len(b"Use the build.")
+
+
+@pytest.mark.parametrize("replacement", ["exec", "restore"])
+def test_replaced_view_reloads_scoped_guidance_once(work, replacement):
+    root, runtime, pid, _ = work
+    pkg = root / "pkg"
+    pkg.mkdir()
+    (pkg / "AGENTS.md").write_text("Check the build.")
+    checkpoint = runtime.checkpoint.create(pid, "Before scoped guidance", require_capability=False)
+    assert runtime.coding_guidance.target(pid, "pkg/file.py", cwd=".")
+    if replacement == "exec":
+        runtime.exec_process(pid, runtime.config.runtime.coding_image_id, goal="Continue",
+                             preserve_memory=False, preserve_capabilities=True)
+    else:
+        runtime.checkpoint.restore(pid, checkpoint, require_capability=False)
+    assert runtime.coding_guidance.target(pid, "pkg/file.py", cwd=".")
+    assert not runtime.coding_guidance.target(pid, "pkg/file.py", cwd=".")
+
+
+def test_first_scoped_write_waits_for_guidance_before_writing(work):
+    root, runtime, pid, _ = work
+    (root / "pkg").mkdir()
+    (root / "pkg/AGENTS.md").write_text("Check the build.")
+    args = {"path": "pkg/draft.txt", "content": "draft", "expected_content_sha256": "missing"}
+    first = runtime.tools.call(pid, "write_text_file", args)
+    assert not first.ok and "validation_error" in first.error
+    roots = runtime.process.get(pid).memory_view.roots
+    assert any(runtime.memory.get_object(pid, h).provenance.created_from_action == "coding.project_guidance"
+               for h in roots)
+    assert not (root / "pkg/draft.txt").exists()
+    second = runtime.tools.call(pid, "write_text_file", args)
+    assert second.ok, second.error
+    assert (root / "pkg/draft.txt").read_text() == "draft"
+
+
+def test_guidance_uses_stored_spelling_when_rebuilding_view_index(work):
+    root, runtime, pid, _ = work
+    (root / "agents.md").write_text("Build.")
+    if not (root / "AGENTS.md").is_file():
+        pytest.skip("workspace has case-sensitive filenames")
+    assert runtime.coding_guidance.root(pid)
+    assert not runtime.coding_guidance.root(pid)
+    assert runtime.process.get(pid).resource_usage.external_read_bytes == len(b"Build.")
+
+
+def test_independent_processes_can_read_scoped_guidance_concurrently(work, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    root, runtime, first, _ = work
+    second = runtime.process.spawn(image=runtime.config.runtime.coding_image_id, goal="Check right")
+    runtime.filesystem.grant_workspace(second, ["read"], issued_by="host")
+    for name in ("left", "right"):
+        (root / name).mkdir()
+        (root / name / "AGENTS.md").write_text("Use checks.")
+    (root / "AGENTS.md").mkdir()  # A directory cannot provide guidance.
+    both_reading = Barrier(2)
+    read_bytes = runtime.filesystem.read_bytes
+
+    def read_together(pid, path, **options):
+        if path in {"left/AGENTS.md", "right/AGENTS.md"}:
+            both_reading.wait(timeout=10)
+        return read_bytes(pid, path, **options)
+
+    monkeypatch.setattr(runtime.filesystem, "read_bytes", read_together)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        left = pool.submit(runtime.coding_guidance.target, first, "left/task.py", cwd=".")
+        right = pool.submit(runtime.coding_guidance.target, second, "right/task.py", cwd=".")
+        assert left.result() and right.result()
 
 
 def test_edit_version_checks_and_preserves_other_bytes(work, monkeypatch):

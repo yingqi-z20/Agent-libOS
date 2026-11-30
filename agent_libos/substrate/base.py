@@ -1031,6 +1031,7 @@ class PathState:
     kind: str
     size_bytes: int | None = None
     modified_at: str | None = None
+    owner_executable: bool | None = None
 
 
 @dataclass(frozen=True)

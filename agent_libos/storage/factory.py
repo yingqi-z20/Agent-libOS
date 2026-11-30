@@ -17,6 +17,7 @@ POSTGRES_SCHEMES = {"postgres", "postgresql"}
 SQLITE_SCHEME = "sqlite"
 USER_STORE_TARGET = "user"
 USER_STORE_DIRECTORY = (".agent-libos", "runtime")
+TUI_STORE_DIRECTORY = (".agent-libos", "tui")
 USER_STORE_FILENAME = "agent-libos.sqlite"
 _LIBPQ_DSN_FIELD = re.compile(
     r"(?:^|\s)(?:dbname|host|hostaddr|options|password|port|service|sslmode|target_session_attrs|user)\s*=",
@@ -360,10 +361,16 @@ def _user_store_path(home: Path | None = None) -> Path:
     )
 
 
+def ensure_private_tui_directory(home: Path) -> None:
+    """Create or tighten the Host-owned directories for the terminal store."""
+    _ensure_secure_user_store_directory(home, create_missing=True, components=TUI_STORE_DIRECTORY)
+
+
 def _ensure_secure_user_store_directory(
     home: Path | None,
     *,
     create_missing: bool,
+    components: tuple[str, ...] = USER_STORE_DIRECTORY,
 ) -> None:
     if home is None:
         raise ValidationError("cannot establish secure user runtime-store directory")
@@ -380,11 +387,13 @@ def _ensure_secure_user_store_directory(
         _ensure_secure_posix_user_store_directory(
             home,
             create_missing=create_missing,
+            components=components,
         )
         return
     _ensure_secure_portable_user_store_directory(
         home,
         create_missing=create_missing,
+        components=components,
     )
 
 
@@ -392,6 +401,7 @@ def _ensure_secure_posix_user_store_directory(
     home: Path,
     *,
     create_missing: bool,
+    components: tuple[str, ...],
 ) -> None:
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0)
     try:
@@ -399,7 +409,7 @@ def _ensure_secure_posix_user_store_directory(
     except OSError as exc:
         raise ValidationError("cannot establish secure user runtime-store directory") from exc
     try:
-        for component in USER_STORE_DIRECTORY:
+        for component in components:
             if create_missing:
                 try:
                     os.mkdir(component, 0o700, dir_fd=parent_fd)
@@ -452,9 +462,10 @@ def _ensure_secure_portable_user_store_directory(
     home: Path,
     *,
     create_missing: bool,
+    components: tuple[str, ...],
 ) -> None:
     current = home
-    for component in USER_STORE_DIRECTORY:
+    for component in components:
         current = current / component
         try:
             metadata = os.lstat(current)

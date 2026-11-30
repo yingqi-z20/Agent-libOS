@@ -394,7 +394,7 @@ class AsyncProcessScheduler:
             quanta_used = 0
             while not _budget_exhausted(quanta_used, max_quanta):
                 process = self.store.get_process(pid)
-                if process is None or process.status != ProcessStatus.RUNNABLE:
+                if process is None or process.status != ProcessStatus.RUNNABLE or not self._is_schedulable(pid):
                     break
                 try:
                     quanta_used += 1

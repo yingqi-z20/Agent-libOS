@@ -94,7 +94,7 @@ diffs, and running a manual command do not require a model call.
 | Action | In the workbench |
 | --- | --- |
 | Send or edit a multiline request | Enter sends. Ctrl+J inserts a newline. |
-| Include part of a file | Type `@` to search, or enter `@src/parser.py#10-24`. |
+| Include part of a file | Type `@` to search, or enter `@src/parser.py#10-24`. Use `\@` for a literal at sign. Inline code and fenced code blocks are also treated as literal text. |
 | Run a command | Enter `!git status` or another command allowed by the Host's shell policy. Arguments support quoting. |
 | Review changes | Open `/diff` for staged, unstaged, and untracked changes, or select a turn to see the change over its execution interval. Concurrent edits can appear in that interval. |
 | Inspect an edit or test | Expand the tool steps in the conversation. Each edit has a local diff. A completed command shows its working directory, argument list, exit code, and bounded output. |
@@ -123,7 +123,11 @@ Messages already in its mailbox belong to the active turn, including supplements
 sent while a command awaits approval. Each handoff freezes the turn's patch
 and links its edit cards, replies and command receipts. The next turn uses the
 profile selected in `/models` and Runtime checks the materialized context against
-that model's data-flow policy. Model calls and token usage accumulate across turns.
+that model's data-flow policy. If the PID has a native Responses replay history,
+select its bound profile to continue on that PID. To switch profiles, use
+`/restart <new task>`. The new PID begins work after cleanup of the previous
+process tree completes. Model calls and token usage accumulate across turns on
+the same PID.
 An explicit request such as “结束会话” starts the cumulative completion review.
 Closing the interface detaches it. After a resource limit, use `/restart <new task>`
 to start a new PID under the current project's permissions.
@@ -135,13 +139,14 @@ captured change even after subsequent edits. Classified patches and content
 removed by Host retention appear as unavailable.
 
 For a coding task, describe the symptom and the expected behavior. The same
-`coding-agent:v0` image used by CLI processes can search the project and read a
+`coding-agent:v1` image used by new CLI processes can search the project and read a
 numbered window near the end of a large file. It uses the root `AGENTS.md` and
 any applicable subdirectory instructions to choose a check. You can specify
 the command yourself. For example, ask “Fix whitespace-only input, add a
 regression test, and run the parser tests.” Follow the failed and passing
-commands in the transcript. The exit review records whether each command ran
-before or after the last edit. A denied command, timeout, or unknown outcome
+commands in the transcript. The exit review compares the root process's command
+times with the latest recorded workspace edit by that process or its descendants.
+A denied command, timeout, or unknown outcome
 has its own status.
 
 Each edit compares the version read with the file at save time. If another
@@ -1110,7 +1115,7 @@ uv run agent-libos --db user run --interactive --pid <pid> --max-quanta 20
 process. When there are zero or multiple active processes, select the target
 explicitly before entering the interactive loop.
 
-When the selected PID is a root `coding-agent:v0`, its report is followed by
+When the selected PID is a root coding process, its report is followed by
 a question and a blocking receive for `--human` on `--message-channel`. Send a
 follow-up at the same prompt. The PID keeps its context and remaining model
 budget while waiting. Ask it to end the session to run its cumulative completion
@@ -1127,8 +1132,8 @@ Interactive slash commands:
 - `/pid <pid>`: switch the default target process.
 - `/stop` cancels work on the selected root coding process.
 - `/retry` continues the same turn after a retryable model service interruption. The failed call stays in the PID's budget and history. A pending approval still requires a decision on its own card.
-- `/diff` opens the current turn’s patch and verification receipts. Use `/diff 1` to revisit the first turn. Automatic baseline capture uses the PID’s reusable workspace and Git read grants. A missing baseline or an expired receipt is labeled in the review.
-- `/restart <new task>` starts a new coding PID in the conversation after a stop or handoff. The Host recompiles eligible launch grants and evaluates command approvals on the new PID.
+- `/diff` opens the current turn’s patch and verification receipts. Use `/diff 1` to revisit the first turn. Automatic snapshots use the PID’s reusable workspace and Git read grants. When the PID has a finite external read budget, the CLI skips automatic snapshots and labels the missing baseline. This preserves the budget for the task. Its edit and command receipts remain available under the Host retention policy.
+- After a stop or handoff, `/restart <new task>` starts a fresh coding PID once the previous process tree finishes cleanup. If cleanup fails, repeating `/restart` retries the unfinished work on that tree. The Host recompiles eligible launch grants and evaluates command approvals on the new PID. While attached, the CLI can carry the original launch text as labeled history when the process can read it and data-flow policy permits sending it to the model. This temporary source expires when the CLI closes. If the original process and the temporary source have both been released, the new turn can still use its retained messages and replies.
 - `/answer <text>` or plain text while a human question is pending: answer the
   pending request.
 - `/approve` and `/reject`: resolve an ordinary approval or a permission

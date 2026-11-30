@@ -147,8 +147,16 @@ def test_interactive_trial_preserves_host_prompt_layout(tmp_path, monkeypatch, l
 
 
 def test_old_terminal_session_gets_workspace_skill_on_its_next_turn(tmp_path, monkeypatch):
+    """Reopen a pre-workspace store, replay its live PID, dispatch its queued TaskRun, and launch a new turn."""
+    from hashlib import sha256
+
+    from agent_libos.models import TaskRunRetention, TaskRunSpecV1, TaskRunStatus
+    from agent_libos.models.task_runs import canonical_task_run_json
     from agent_libos.modules import core
+    from agent_libos.utils.serde import to_jsonable
+    from tests.providers import test_tui_workbench
     from tests.providers.test_tui_workbench import _workbench
+    from tests.runtime.test_responses_replay_executor import CONFIG, ReplayClient, completion
 
     project, state = tmp_path / "project", tmp_path / "host"
     project.mkdir()
@@ -156,6 +164,8 @@ def test_old_terminal_session_gets_workspace_skill_on_its_next_turn(tmp_path, mo
     (project / "parser.py").write_text("def parse(): pass\n")
     build_images = core.build_default_images
     added = {"glob_files", "grep_files", "read_file_lines", "edit_text_file"}
+    config = replace(CONFIG, task_runs=replace(CONFIG.task_runs, plaintext_payloads_enabled=True))
+    monkeypatch.setattr(test_tui_workbench, "DEFAULT_CONFIG", config)
 
     def previous_images(config):
         images = build_images(config)
@@ -164,10 +174,20 @@ def test_old_terminal_session_gets_workspace_skill_on_its_next_turn(tmp_path, mo
                         image.system_prompt, count=1, flags=re.DOTALL)
         images[image.image_id] = replace(image, system_prompt=prompt,
                                          default_tools=[t for t in image.default_tools if t not in added])
+        # Pin the complete default v0 manifest shipped at 85e8ff9. The old
+        # store must keep exercising that release when the current image evolves.
+        encoded = canonical_task_run_json(to_jsonable(images[image.image_id])).encode("utf-8")
+        assert sha256(encoded).hexdigest() == "6c6ff2baed343ad7eff5c5085587adf54afeef681f2bb72c113c7a3bc3d2c7fd"
         return images
 
     with monkeypatch.context() as previous:
         previous.setattr(core, "build_default_images", previous_images)
+        # The old one-shot Host sent the image's system prompt without a
+        # coding-session contract. Its persisted Responses prefix must replay.
+        previous.setattr("agent_libos.llm.executor.coding_root", lambda *_: False)
+        previous.setattr(test_tui_workbench, "DEFAULT_CONFIG", replace(
+            config, runtime=replace(config.runtime, coding_image_id="coding-agent:v0"),
+        ))
         with _workbench(project, state) as (bench, runtime):
             bench.set_trust(True)
             session = bench.snapshot()["session_id"]
@@ -176,15 +196,35 @@ def test_old_terminal_session_gets_workspace_skill_on_its_next_turn(tmp_path, mo
             pid = bench.history.get_turn(original).pid
             assert not added.intersection(runtime.process.get(pid).tool_table)
             runtime.process.exit(pid)
+            live = runtime.process.spawn(image="coding-agent:v0", goal="Resume the old binding")
+            runtime.llm.client = old = ReplayClient([completion(1, name="discover_skills", arguments={"query": "time"})])
+            assert runtime.run_process_once(live)["ok"]
+            queued = runtime.task_runs.create(TaskRunSpecV1(
+                goal="Review project", display_title="Old coding run", image_id="coding-agent:v0",
+                retention=TaskRunRetention.PERMANENT,
+            ), client_request_id="old-coding")
 
     with _workbench(project, state) as (bench, runtime):
         assert bench.snapshot()["session_id"] == session
         assert bench.history.get_turn(original).pid == pid
-        upgrades = runtime.store.list_audit(actor="module:agent-libos-core:v0", action="image.replace")
-        assert [entry.target for entry in upgrades] == ["image:coding-agent:v0"]
+        assert not runtime.store.list_audit(actor="module:agent-libos-core:v0", action="image.replace")
+        runtime.llm.client = resumed = ReplayClient([
+            completion(2, name="discover_skills", arguments={"query": "time"}),
+            completion(3, name="discover_skills", arguments={"query": "time"}),
+        ])
+        assert runtime.run_process_once(live)["ok"]
+        assert resumed.inputs[0][0] == old.inputs[0][0]
+        recovered = runtime.task_runs.get(queued.run_id)
+        assert recovered.status == TaskRunStatus.QUEUED
+        advanced = runtime.task_runs.run_until_blocked(
+            queued.run_id, expected_revision=recovered.revision, command_id="continue", max_quanta=1,
+        )
+        assert advanced.status == TaskRunStatus.RUNNING, advanced.blockers
+        assert resumed.inputs[1][0] == old.inputs[0][0]
         monkeypatch.setattr(bench, "_schedule", lambda turn_id: None)
         current = bench.submit("Find it again", request_id="new")
         new_pid = bench.history.get_turn(current).pid
+        assert runtime.process.get(new_pid).image_id == "coding-agent:v1"
         skill = get_builtin_skill_catalog().get("agent-libos-coding-workspace")
         activated = runtime.tools.call(new_pid, "activate_skill", {
             "skill_id": skill.skill_id, "expected_package_sha256": skill.package_sha256})
@@ -204,7 +244,7 @@ class InteractiveCodingModel(CodingModel):
         from benchmarks.long_horizon_agent.interactive_coding import SECOND
 
         prompt = "\n".join(str(m.get("content")) for m in messages)
-        assert "Host interactive completion contract" in messages[0]["content"]
+        assert any("Host interactive completion contract" in m["content"] for m in messages if m["role"] == "user")
         if self.step in (5, 8) and self.step not in self.reported:
             self.reported.add(self.step)
             receive = {"sender": f"human:{DEFAULT_CONFIG.runtime.default_human}", "channel": "tui",

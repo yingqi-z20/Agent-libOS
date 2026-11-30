@@ -339,6 +339,7 @@ def test_build_backend_runtime_dependencies_and_project_urls_are_bounded() -> No
         "psutil>=7.0.0,<8",
         "pydantic>=2.13.4,<3",
         "jsonschema>=4.25.0,<5",
+        "markdown-it-py>=4.2.0,<5",
         "pathspec>=1.1.1,<2",
         "pyyaml>=6.0.3,<7",
         "regex>=2024.11.6,<2027",

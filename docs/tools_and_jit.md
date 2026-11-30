@@ -125,7 +125,7 @@ new coercion. Prompt-cache v2 remains a Host opt-in with its own release gate.
 
 ## Coding workspace
 
-`coding-agent:v0` can discover and activate `agent-libos-coding-workspace` in a
+`coding-agent:v1` can discover and activate `agent-libos-coding-workspace` in a
 CLI process or a terminal session. The tools operate on Git and ordinary
 directories through the Runtime filesystem provider. They run in Python and
 require neither ripgrep nor Deno.
@@ -141,9 +141,16 @@ Returned file paths are relative to the process working directory and can be
 passed directly to a line read. Search returns `matches`, `cursor`,
 `incomplete`, and `reasons`. Continue with
 the same query and the returned cursor. Each page checks current permissions
-and has its own scan budget. Empty matches with `incomplete=false` establish
-that the search finished. Binary files, unreadable paths, and scan limits
-explain partial results. To create a file, use `write_text_file` with
+and has its own scan budget. Searches use reusable read permissions. An
+explicit single-file read can request approval where a search reports partial
+coverage. Empty matches with `incomplete=false` establish that the search
+finished. An explicitly ignored root, unavailable rules, binary files, and
+scan limits appear in the reasons for a partial result.
+
+Directory listings and complete source reads use the remaining external read
+budget. Grep, line reads, and edit hunks count LF-delimited lines and preserve
+CRLF in source edits. Line reads defer a preview to the next page when only
+the current page lacks room. To create a file, use `write_text_file` with
 `expected_content_sha256="missing"`. Deletions retain their separate approval.
 
 The process reads the root `AGENTS.md` with reusable read authority and

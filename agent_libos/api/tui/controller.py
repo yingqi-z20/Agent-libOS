@@ -4,16 +4,21 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from functools import partial
 from hashlib import sha256
+from itertools import islice
 import json
 from collections import defaultdict
 import os
 import threading
 from typing import TYPE_CHECKING, Any
 
-from agent_libos.api.interactive_coding import MODEL_RETRY_NOTICE, can_retry_model, retry_model
+from agent_libos.api.interactive_coding import (
+    MODEL_RETRY_NOTICE, can_retry_model, cancel_coding_tree, coding_process_tree, retry_model, stage_coding_restart,
+)
 from agent_libos.llm.interactive import budget_stopped, budget_summary, interactive_coding, waiting_for_input
+from agent_libos.config.defaults import is_coding_image
 from agent_libos.models import (
     DataFlowContext, DataFlowOutcome, DataSink, ProcessMessage, ProcessMessageKind,
     ProcessMessageStatus, ProcessStatus,
@@ -33,7 +38,6 @@ if TYPE_CHECKING:
     from agent_libos import Runtime
 
 _TERMINAL = {ProcessStatus.EXITED, ProcessStatus.FAILED, ProcessStatus.KILLED}
-_TRANSCRIPT_PAGE_SIZE = 8
 _UNAVAILABLE = {"unknown", "unavailable", "not_started"}
 _AWAITING = "awaiting_input"
 _FINISHED = {s.value for s in _TERMINAL} | _UNAVAILABLE | {_AWAITING}
@@ -54,11 +58,15 @@ class Workbench:
         self._manifests = runtime.authority_manifests
         self._profiles = runtime.llms
         self._advance = runtime.run_until_idle
+        self._scope = partial(coding_process_tree, runtime.uow.processes.list_child_processes)
+        self._runnable = runtime.scheduler.runnable_pids
         self._can_retry_model = partial(can_retry_model, runtime)
         self._retry_model = partial(retry_model, runtime)
         self._evidence = TurnEvidence(runtime, history)
         self._patch_process = runtime.uow.processes.patch_process
+        self._replay_head = runtime.uow.processes.get_llm_replay_head
         self._transaction = runtime.uow.transaction
+        self._memory_lock = runtime.memory.ownership_locked
         self._audit = runtime.audit
         self._classify = runtime.data_flow.classify_egress_snapshot
         self._require_cap = runtime.capability.require
@@ -95,19 +103,21 @@ class Workbench:
     def _turn_binding(self, pid: str) -> tuple[str, str] | None:
         manifest = self._manifests.get_for_process(pid)
         if (manifest is not None and self.operations.owns_turn(manifest)
-                and manifest.image_id == self.config.runtime.coding_image_id):
+                and is_coding_image(manifest.image_id, self.config.runtime.coding_image_id)):
             return manifest.metadata.get("tui_session"), manifest.metadata.get("tui_turn")
         return None
 
     def _owns_turn(self, turn: Turn, pid: str) -> bool:
         binding = self._turn_binding(pid)
+        if turn.kind == "restart":
+            return binding == (turn.session_id, turn.id)
         return bool(binding and binding[0] == turn.session_id and (
             binding[1] == turn.id or ("launch_turn", binding[1]) in self.history.refs(turn.id)
         ))
 
     def _recoverable_bindings(self, turns: list[Turn]) -> dict[tuple[str, str], list[str]]:
         bindings: dict[tuple[str, str], list[str]] = {}
-        if any(not t.pid and t.status == "prepared" for t in turns):
+        if any(not t.pid and (t.status == "prepared" or t.kind == "restart" and t.status == "unknown") for t in turns):
             for proc in self._processes.list():
                 if binding := self._turn_binding(proc.pid):
                     bindings.setdefault(binding, []).append(proc.pid)
@@ -126,12 +136,17 @@ class Workbench:
             if not pid and len(matches) == 1:
                 pid = matches[0]
                 self.history.bind_pid(turn.id, pid)
+            if not pid and turn.kind == "restart" and not matches and turn.status in {"prepared", "unknown"}:
+                self.history.finish(turn.id, "not_started")
+                continue
             if not pid and turn.status in _FINISHED:
                 continue
             status = self._recover_status(turn, pid)
             if status != turn.status:
                 self.history.finish(turn.id, status)
-            if status == ProcessStatus.RUNNABLE.value:
+            if status == ProcessStatus.RUNNABLE.value or (
+                status == ProcessStatus.WAITING_EVENT.value and pid and self._runnable(pids=self._scope(pid))
+            ):
                 resumable.append(turn.id)
         return resumable
 
@@ -144,6 +159,11 @@ class Workbench:
             if turn.status == "not_started":
                 return turn.status
             refs = self.history.refs(turn.id)
+            if turn.kind == "restart":
+                if ("admitted", turn.id) not in refs:
+                    return self._recover_unadmitted_restart(pid)
+                if self.operations.trusted:
+                    self._resume_restart(pid, refs)
             process = self._processes.get(pid)
             if ("input_ready", turn.id) in refs and ("admitted", turn.id) not in refs:
                 if not self._confirm_admission(turn, pid):
@@ -196,7 +216,7 @@ class Workbench:
             raise CapabilityDenied("Trust this project in /permissions first")
 
     def _current_turn(self, session_id: str) -> Turn | None:
-        turn = self.history.boundary_turn(session_id, latest=True)
+        turn = self.history.boundary_turn(session_id, latest=True, skip_not_started=True)
         if turn is None or not turn.pid or turn.status in _FINISHED:
             return None
         self._finish_turn(turn)
@@ -222,6 +242,7 @@ class Workbench:
             self._require_trust()
             receipt = _fingerprint(session.id, key)
             digest = _fingerprint(receipt, "restart", text) if restart else _fingerprint(receipt, text)
+            self._recover_session_restart(session.id)
             # Both initial sends and follow-ups keep their original identity
             # after process exit. A late retry cannot create another turn.
             if found := self._existing_submission(session.id, receipt, digest, text):
@@ -233,16 +254,16 @@ class Workbench:
                 self._post_follow_up(current, text, receipt, digest)
                 return current.id
             parked = self._continuation(session.id, restart=restart)
-            turn_id = self._start_turn(session, receipt, digest, text, None if restart else parked)
-            if restart and parked:
-                self._processes.cancel(parked, "Restarted from terminal workbench")
-            return turn_id
+            return self._start_turn(session, receipt, digest, text, None if restart else parked,
+                                    restart_from=parked if restart else None)
 
     def _continuation(self, session_id: str, *, restart: bool) -> str | None:
-        previous = self.history.boundary_turn(session_id, latest=True)
+        previous = self.history.boundary_turn(session_id, latest=True, skip_not_started=True)
         parked = self._parked_pid(previous)
         if previous and previous.pid and previous.status not in _UNAVAILABLE:
             process = self._processes.get(previous.pid)
+            if restart and process.status in _TERMINAL and self._owns_turn(previous, previous.pid):
+                return previous.pid
             if budget_stopped(process) or (previous.status == _AWAITING and not parked):
                 if not restart:
                     raise WorkbenchInputError("Process stopped or its wait changed. Use /restart <new task>")
@@ -252,8 +273,7 @@ class Workbench:
             if not restart:
                 raise WorkbenchInputError("Prior input delivery is unconfirmed. Review the turn, then use /restart <new task>")
             if previous.pid and self._owns_turn(previous, previous.pid):
-                if self._processes.get(previous.pid).status not in _TERMINAL:
-                    return previous.pid
+                return previous.pid
         return parked
 
     def _parked_pid(self, previous: Turn | None) -> str | None:
@@ -267,50 +287,143 @@ class Workbench:
             return p.pid
         return None
 
-    def _start_turn(self, session, receipt: str, digest: str, text: str, parked: str | None) -> str:
+    def _discard_restart(self, pid: str) -> None:
+        cancel_coding_tree(self._processes, pid, "Restart did not finish admission")
+
+    def _recover_unadmitted_restart(self, pid: str) -> str:
+        # Even a confirmed mailbox write cannot admit a staged restart. Its
+        # predecessor remains the session boundary until retirement succeeds.
+        if self.operations.trusted:
+            try:
+                self._discard_restart(pid)
+                return "not_started"
+            except LibOSError:
+                pass  # Retry the interrupted cleanup on explicit submission.
+        return "unknown"
+
+    def _resume_restart(self, pid: str, refs: list[tuple[str, str]]) -> bool:
+        process = self._processes.get(pid)
+        if process.status != ProcessStatus.PAUSED or ("restart_pause", str(process.state_generation)) not in refs:
+            return False
+        self._processes.resume(pid, expected_state_generation=process.state_generation)
+        return True
+
+    def _recover_session_restart(self, session_id: str) -> None:
+        turn = self.history.boundary_turn(session_id, latest=True, skip_not_started=True)
+        if not turn or turn.kind != "restart" or turn.status in (_FINISHED - {"unknown"}):
+            return
+        if not turn.pid:
+            # A launch can publish its claim before either the pause or its
+            # compensating cancellation returns a PID to the submitting code.
+            matches = self._recoverable_bindings([turn]).get((turn.session_id, turn.id), [])
+            if not matches:
+                self.history.finish(turn.id, "not_started")
+                return
+            if len(matches) == 1:
+                self.history.bind_pid(turn.id, matches[0])
+                turn = self.history.get_turn(turn.id)
+        if not turn.pid or not self._owns_turn(turn, turn.pid):
+            raise WorkbenchInputError("Cannot confirm the process for the interrupted restart")
+        refs = self.history.refs(turn.id)
+        if ("admitted", turn.id) not in refs:
+            self._discard_restart(turn.pid)
+            self.history.finish(turn.id, "not_started")
+            return
+        resumed = self._resume_restart(turn.pid, refs)
+        if resumed or turn.status == "unknown":
+            status = self._processes.get(turn.pid).status
+            if status == ProcessStatus.RUNNABLE:
+                self._schedule(turn.id)
+            self.history.finish(turn.id, status.value)
+
+    def _launch_turn(self, turn: Turn, text: str) -> tuple[str, int | None]:
+        launch = dict(
+            image=self.config.runtime.coding_image_id, goal=text, llm_profile_id=turn.profile_id, working_directory=".",
+            authority_manifest=self.operations.manifest({"tui_session": turn.session_id, "tui_turn": turn.id}),
+        )
+        if turn.kind == "restart":
+            return stage_coding_restart(self._processes, **launch)
+        return self._processes.spawn(**launch), None
+
+    def _start_turn(self, session, receipt: str, digest: str, text: str, parked: str | None,
+                    *, restart_from: str | None = None) -> str:
+        if parked:
+            self._check_parked_profile(parked, session.profile_id)
         # Reject an invalid reference while the previous handoff is still intact.
         attachments = self._resolve_files(parked, text) if parked else None
-        previous = self.history.boundary_turn(session.id, latest=True)
+        previous = self.history.boundary_turn(session.id, latest=True, skip_not_started=True)
         restore = not parked or (previous and previous.id not in self._live_turns)
-        turn = self.history.start_turn(session.id, receipt, session.profile_id, kind="continuation" if parked else "agent")
+        kind = "restart" if restart_from else ("continuation" if parked else "agent")
+        turn = self.history.start_turn(session.id, receipt, session.profile_id, kind=kind)
         self.history.add_ref(turn.id, "input_hash", digest)
         self._live_turns.add(turn.id)
         pid = parked
+        pause_generation = None
         try:
             if parked:
                 self.history.add_ref(turn.id, "launch_turn", self._turn_binding(parked)[1])
-                self._select_parked_profile(parked, session.profile_id)
             else:
-                pid = self._processes.spawn(
-                    image=self.config.runtime.coding_image_id, goal=text,
-                    llm_profile_id=session.profile_id, working_directory=".",
-                    authority_manifest=self.operations.manifest({"tui_session": session.id, "tui_turn": turn.id}),
-                )
+                pid, pause_generation = self._launch_turn(turn, text)
             self.history.bind_pid(turn.id, pid)
-            self._add_files(pid, turn.id, text, receipt, resolved=attachments)
-            if restore:
-                self._carry_history(pid, session.profile_id, self._context(session.id, turn.id, pid))
             self._baseline[turn.id] = self._capture()
-            self.history.add_ref(turn.id, "input_ready", receipt)
+            prior = self._context(session.id, turn.id, pid) if restore else ()
+            if parked and restore:
+                # Historical attachments may require provider reads. Resolve
+                # the bounded inputs before locking Object Memory or the store.
+                prior = tuple(islice(prior, self.config.llm_context.recent_event_scan_limit))
+            # A reused PID still owns the previous handoff. Roll back all
+            # proposed profile and memory changes if this input is refused.
+            with (self._memory_lock() if parked else nullcontext(),
+                  self._transaction() if parked else nullcontext()):
+                if parked:
+                    self._select_parked_profile(parked, session.profile_id)
+                self._add_files(pid, turn.id, text, receipt, resolved=attachments)
+                if restore:
+                    self._carry_history(pid, session.profile_id, prior)
+                self.history.add_ref(turn.id, "input_ready", receipt)
             self._record_input(pid, turn.id, text, receipt, first=not parked)
-            self.history.add_ref(turn.id, "admitted", turn.id)
+            if restart_from:
+                cancel_coding_tree(self._processes, restart_from, "Explicit interactive restart")
+                self.history.seal_turn(turn.id, "running", [("restart_pause", str(pause_generation)), ("admitted", turn.id)])
+                self._processes.resume(pid, expected_state_generation=pause_generation)
+            else:
+                self.history.add_ref(turn.id, "admitted", turn.id)
             self._schedule(turn.id)
             return turn.id
         except Exception as exc:
-            if pid and ("input_ready", receipt) in self.history.refs(turn.id):
-                # Delivery and the UI index commit independently. Never resend
-                # or cancel a process whose mailbox write may have committed.
-                self.history.finish(turn.id, "unknown")
+            if not self._abort_admission(turn, pid):
                 raise
-            if pid and self._processes.get(pid).status not in _TERMINAL:
-                self._processes.cancel(pid, "TUI turn admission failed")
-            self.history.finish(turn.id, "not_started")
             raise SubmissionNotStarted(exc) from exc
+
+    def _abort_admission(self, turn: Turn, pid: str | None) -> bool:
+        refs = self.history.refs(turn.id)
+        if turn.kind == "restart" and ("admitted", turn.id) not in refs:
+            self.history.finish(turn.id, "unknown")
+            if not pid:
+                return False  # Reconcile the launch manifest before classifying its outcome.
+            self._discard_restart(pid)
+        elif pid and ("input_ready", turn.id) in refs:
+            # Delivery and the index commit independently. Reconcile a
+            # possibly delivered message before considering another send.
+            self.history.finish(turn.id, "unknown")
+            return False
+        elif pid and turn.kind != "continuation" and self._processes.get(pid).status not in _TERMINAL:
+            self._processes.cancel(pid, "TUI turn admission failed")
+        self._baseline.pop(turn.id, None)
+        self._volatile_inputs.pop(turn.id, None)
+        self._live_turns.discard(turn.id)
+        self.history.finish(turn.id, "not_started")
+        return True
+
+    def _check_parked_profile(self, pid: str, profile_id: str) -> None:
+        if self._processes.get(pid).llm_profile_id != profile_id and self._replay_head(pid) is not None:
+            raise WorkbenchInputError("This conversation is bound to its model profile. Use /restart <new task> to switch.")
 
     def _select_parked_profile(self, pid: str, profile_id: str) -> None:
         # A fresh logical model call materializes labeled inputs and enforces
         # the selected profile's Sink, including all earlier observed data.
         with self._transaction():
+            self._check_parked_profile(pid, profile_id)
             p = self._processes.get(pid)
             if p.llm_profile_id == profile_id:
                 return
@@ -322,7 +435,7 @@ class Workbench:
 
     def _confirm_admission(self, turn: Turn, pid: str) -> bool:
         refs = self.history.refs(turn.id)
-        if ("input_ready", turn.id) not in refs:
+        if ("input_ready", turn.id) not in refs or (turn.kind == "restart" and ("admitted", turn.id) not in refs):
             return False
         found = self._messages.list(pid, include_acked=True, sender=f"human:{self.config.runtime.default_human}",
                                     channel="tui", correlation_id=turn.id)
@@ -487,13 +600,11 @@ class Workbench:
             return
         self._notes.pop(turn_id, None)
         self._scheduled.add(turn_id)
-        self._worker.submit(self._drive, turn_id)
-
-    def _scope(self, pid: str) -> list[str]:
-        pids = [pid]
-        for parent in pids:
-            pids.extend(p.pid for p in self._processes.list_children(parent))
-        return pids
+        try:
+            self._worker.submit(self._drive, turn_id)
+        except BaseException:
+            self._scheduled.discard(turn_id)
+            raise
 
     def _drive(self, turn_id: str) -> None:
         try:
@@ -560,9 +671,7 @@ class Workbench:
         with self._guard:
             current = self._current_turn(self._session.id)
             if current and current.pid:
-                for pid in reversed(self._scope(current.pid)):
-                    if self._processes.get(pid).status not in _TERMINAL:
-                        self._processes.cancel(pid, "Stopped from terminal workbench")
+                cancel_coding_tree(self._processes, current.pid, "Stopped from terminal workbench")
                 self._finish_turn(current)
 
     def retry(self) -> None:
@@ -811,7 +920,7 @@ class Workbench:
 
     def _page(self) -> HistoryPage:
         cursors = self._page_cursors.get(self._session.id)
-        return self.history.page(self._session.id, _TRANSCRIPT_PAGE_SIZE, cursors[-1] if cursors else None)
+        return self.history.page(self._session.id, self.config.gui.tui_history_page_size, cursors[-1] if cursors else None)
 
     def page_history(self, direction: str) -> None:
         with self._guard:

@@ -14,6 +14,7 @@ BUILTIN_IMAGE_IDS = {
     "analysis-agent:v0",
     "base-agent:v0",
     "coding-agent:v0",
+    "coding-agent:v1",
     "maintenance-agent:v0",
     "operator-agent:v0",
     "research-agent:v0",

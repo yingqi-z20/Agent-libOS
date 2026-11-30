@@ -38,6 +38,11 @@ def reusable_capabilities_only() -> Iterator[None]:
         _reusable_only.reset(token)
 
 
+def requires_reusable_capability() -> bool:
+    """Whether a compound or optional observation must skip interactive reads."""
+    return _reusable_only.get()
+
+
 def _require_finite_use_allowed() -> None:
     if _reusable_only.get():
         raise CapabilityDenied("Host observation requires reusable authority")

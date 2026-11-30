@@ -14,6 +14,7 @@ from agent_libos.human.terminal import terminal_safe_text
 from agent_libos.models import DataFlowContext
 from agent_libos.models.exceptions import CapabilityDenied
 from agent_libos.tools.coding_feedback import command_status, result_snapshot
+from .history import Turn
 
 
 def _command_text(data: dict) -> str:
@@ -32,7 +33,8 @@ def _command_text(data: dict) -> str:
 class ToolFeedback:
     def __init__(
         self, runtime: Any, history: Any,
-        snapshot_display: Callable[[str, str, DataFlowContext], DataFlowContext | None], *, turn_for=None,
+        snapshot_display: Callable[[str, str, DataFlowContext], DataFlowContext | None], *,
+        turn_for: Callable[[str, str], Turn | None] | None = None,
     ) -> None:
         self._snapshot = partial(result_snapshot, runtime)
         self._manifests = runtime.authority_manifests
@@ -75,7 +77,7 @@ class ToolFeedback:
             body = body[:self._limit] + "\n[truncated]"
         return status, terminal_safe_text(body, multiline=True), flow
 
-    def _tui_turn(self, pid: str, started_at: str):
+    def _tui_turn(self, pid: str, started_at: str) -> Turn | None:
         manifest = self._manifests.get_for_process(pid)
         if manifest and manifest.issued_by == "tui.host":
             return self._history.turn_at(manifest.metadata.get("tui_session"), pid, started_at)

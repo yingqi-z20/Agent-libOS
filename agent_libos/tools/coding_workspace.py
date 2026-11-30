@@ -5,16 +5,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 import hashlib
+from io import StringIO
 import json
 from pathlib import PurePosixPath
 from posixpath import relpath
+import re
 import time
 from typing import Any, Iterator
 
 import regex
 from pathspec import GitIgnoreSpec
 
-from agent_libos.models.exceptions import CapabilityDenied, NotFound, ValidationError
+from agent_libos.capability.lease import reusable_capabilities_only
+from agent_libos.models.exceptions import CapabilityDenied, FileReadLimitExceeded, NotFound, ResourceLimitExceeded, ValidationError
 
 
 class SourceError(ValidationError):
@@ -41,6 +44,11 @@ class TextMatchNotUnique(SourceError):
     pass
 
 
+def source_lines(text: str) -> list[str]:
+    """Git-style lines delimited by LF, preserving CRLF and any final partial line."""
+    return StringIO(text, newline="\n").readlines()
+
+
 @dataclass(frozen=True)
 class Source:
     path: str
@@ -48,15 +56,21 @@ class Source:
     sha256: str
 
     def window(self, first: int, count: int, *, require_end: bool = False) -> tuple[list[str], int | None]:
-        rows = self.text.splitlines(keepends=True)
+        rows = source_lines(self.text)
         if first < 1 or count < 1 or first > max(1, len(rows)) or (require_end and first + count - 1 > len(rows)):
             raise SourceError("referenced line is outside the file")
         end = min(len(rows), first - 1 + count)
         return rows[first - 1:end], end + 1 if end < len(rows) else None
 
 
-def read_source(filesystem: Any, pid: str, path: str, cwd: str, max_bytes: int) -> Source:
-    observed = filesystem.read_bytes(pid, path, cwd=cwd, max_bytes=max_bytes)
+def read_source(
+    filesystem: Any, pid: str, path: str, cwd: str, max_bytes: int, *, require_complete: bool = False
+) -> Source:
+    options = {"require_complete": True} if require_complete else {}
+    try:
+        observed = filesystem.read_bytes(pid, path, cwd=cwd, max_bytes=max_bytes, **options)
+    except FileReadLimitExceeded as exc:
+        raise FileExceedsReadLimit(str(exc)) from exc
     if observed.truncated:
         raise FileExceedsReadLimit("file exceeds the Host read limit")
     if b"\0" in observed.content:
@@ -66,6 +80,29 @@ def read_source(filesystem: Any, pid: str, path: str, cwd: str, max_bytes: int) 
     except UnicodeDecodeError as exc:
         raise FileIsNotUTF8("file is not UTF-8 text") from exc
     return Source(observed.path, text, hashlib.sha256(observed.content).hexdigest())
+
+
+def _remaining_read_bytes(resources: Any, pid: str) -> int | None:
+    remaining = resources.remaining_cumulative(pid, "max_external_read_bytes", "external_read_bytes")
+    return None if remaining is None else int(remaining)
+
+
+def _read_limit(resources: Any, pid: str, ceiling: int) -> int:
+    remaining = _remaining_read_bytes(resources, pid)
+    if remaining == 0:
+        raise ResourceLimitExceeded("external read budget exhausted")
+    return ceiling if remaining is None else min(ceiling, remaining)
+
+
+def read_coding_source(runtime: Any, pid: str, path: str, cwd: str) -> Source:
+    hard_limit = runtime.config.tools.filesystem_read_hard_limit_bytes
+    ceiling = _read_limit(runtime.resources, pid, hard_limit)
+    try:
+        return read_source(runtime.filesystem, pid, path, cwd, ceiling, require_complete=True)
+    except FileExceedsReadLimit as exc:
+        if ceiling == hard_limit:
+            raise
+        raise FileExceedsReadLimit("complete file exceeds remaining external read budget") from exc
 
 
 def bounded_text(text: str, limit: int) -> tuple[str, bool]:
@@ -81,7 +118,9 @@ def _matches_file_glob(path: PurePosixPath, pattern: str) -> bool:
     # A ** covers any number of directories, including zero.
     parts = path.parts
     offsets = {0}
-    selectors = pattern.removeprefix("/").split("/")
+    selectors = [part for part in pattern.split("/") if part not in {"", "."}]
+    if not selectors or pattern.endswith("/"):
+        return False
     if selectors[-1] == "**":
         selectors.append("*")
     for selector in selectors:
@@ -96,7 +135,7 @@ def _matches_file_glob(path: PurePosixPath, pattern: str) -> bool:
 
 def edit_source(runtime: Any, pid: str, cwd: str, path: str, digest: str, old: str, new: str) -> dict:
     limits = runtime.config.tools
-    source = read_source(runtime.filesystem, pid, path, cwd, limits.filesystem_read_hard_limit_bytes)
+    source = read_coding_source(runtime, pid, path, cwd)
     if source.sha256 != digest:
         raise FileVersionChanged("file version changed; read the affected lines again")
     at = source.text.find(old)
@@ -107,17 +146,22 @@ def edit_source(runtime: Any, pid: str, cwd: str, path: str, digest: str, old: s
     if "\0" in new:
         raise SourceError("replacement must be UTF-8 text without NUL")
     after = source.text[:at] + new + source.text[at + len(old):]
-    if len(after.encode("utf-8")) > limits.filesystem_read_hard_limit_bytes:
+    try:
+        encoded_size = len(after.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise SourceError("replacement must be valid UTF-8 text") from exc
+    if encoded_size > limits.filesystem_read_hard_limit_bytes:
         raise SourceError("result exceeds the Host read limit")
     # Hunk boundaries are the complete affected lines, including common fragments
     # at each end. Unrelated lines in a large file never enter the tool result.
     start = source.text.rfind("\n", 0, at) + 1
     stop = at + len(old)
-    if stop == start or source.text[stop - 1] != "\n" or (new and not new.endswith("\n")):
+    prefix_and_replacement = source.text[start:at] + new
+    if not old.endswith("\n") or (prefix_and_replacement and not prefix_and_replacement.endswith("\n")):
         following = source.text.find("\n", stop)
         stop = len(source.text) if following < 0 else following + 1
-    old_lines = source.text[start:stop].splitlines(keepends=True)
-    new_lines = after[start:stop + len(new) - len(old)].splitlines(keepends=True)
+    old_lines = source_lines(source.text[start:stop])
+    new_lines = source_lines(after[start:stop + len(new) - len(old)])
     line = source.text.count("\n", 0, start) + 1
     hunk = [f"--- a/{source.path}\n+++ b/{source.path}\n",
             f"@@ -{line if old_lines else line - 1},{len(old_lines)} +{line if new_lines else line - 1},{len(new_lines)} @@\n"]
@@ -137,6 +181,7 @@ class WorkspaceSearch:
     def __init__(self, runtime: Any, pid: str, cwd: str, args: Any, *, grep: bool) -> None:
         self.capabilities = runtime.capability
         self.fs = runtime.filesystem
+        self.resources = runtime.resources
         self.pid = pid
         self.cwd = cwd
         self.args = args
@@ -164,11 +209,22 @@ class WorkspaceSearch:
         self.last: dict | None = None
         self.more = False
 
+    @staticmethod
+    def _ignored(path: PurePosixPath, *, directory: bool, rules: list) -> bool:
+        ignored = False
+        for base, spec in rules:
+            local = str(path.relative_to(base)) + ("/" if directory else "")
+            decision = spec.check_file(local).include
+            if decision is not None:
+                ignored = decision
+        return ignored
+
     def _ignore_rules(self, directory: str, known: bool | None) -> GitIgnoreSpec | None:
         if known is False:
             return None
         path = str(PurePosixPath(directory) / ".gitignore")
-        budget = min(self.remaining_bytes, self.limits.filesystem_read_hard_limit_bytes)
+        scan_limit = min(self.remaining_bytes, self.limits.filesystem_read_hard_limit_bytes)
+        budget = _read_limit(self.resources, self.pid, scan_limit)
         if budget <= 0:
             raise SourceError("ignore rules exceed scan byte limit")
         try:
@@ -181,7 +237,7 @@ class WorkspaceSearch:
         self.remaining_bytes -= len(rules.text.encode("utf-8"))
         try:
             return GitIgnoreSpec.from_lines(rules.text.splitlines())
-        except ValueError as exc:
+        except (ValueError, re.error) as exc:
             raise SourceError("invalid ignore rules") from exc
 
     def _entries(self, directory: str, parents: list) -> Iterator[tuple[Any, list]]:
@@ -189,12 +245,21 @@ class WorkspaceSearch:
             self.reasons.add("directory scan limit")
             return
         try:
-            listing = self.fs.read_directory(self.pid, directory, cwd=".", limit=self.entries_left)
-            self.entries_left -= max(1, len(listing.entries))
+            remaining = _remaining_read_bytes(self.resources, self.pid)
+            limit = self.entries_left
+            if remaining is not None:
+                limit = min(limit, self.fs.affordable_directory_entries(remaining))
+            if limit <= 0:
+                raise ResourceLimitExceeded("directory metadata exceeds remaining read budget")
+            listing = self.fs.read_directory(self.pid, directory, cwd=".", limit=limit)
             if listing.truncated:
-                self.reasons.add("directory scan limit")
+                self.reasons.add("external read budget" if limit < self.entries_left else "directory scan limit")
+            self.entries_left -= max(1, len(listing.entries))
             has_ignore = any(e.name == ".gitignore" for e in listing.entries)
             rules = self._ignore_rules(directory, None if listing.truncated else has_ignore)
+        except ResourceLimitExceeded:
+            self.reasons.add("external read budget")
+            return
         except (CapabilityDenied, NotFound, SourceError):
             self.reasons.add("unavailable directory or ignore rules")
             return
@@ -206,13 +271,7 @@ class WorkspaceSearch:
             if entry.name.casefold() == ".git" or entry.kind not in {"directory", "file"}:
                 continue
             is_dir = entry.kind == "directory"
-            ignored = False
-            for base, spec in stack:
-                local = str(PurePosixPath(entry.path).relative_to(base)) + ("/" if is_dir else "")
-                decision = spec.check_file(local).include
-                if decision is not None:
-                    ignored = decision
-            if ignored:
+            if self._ignored(PurePosixPath(entry.path), directory=is_dir, rules=stack):
                 continue
             if is_dir or _matches_file_glob(PurePosixPath(entry.path).relative_to(self.root), self.pattern):
                 yield entry, stack
@@ -223,19 +282,17 @@ class WorkspaceSearch:
             base = str(parent)
             try:
                 spec = self._ignore_rules(base, None)
+            except ResourceLimitExceeded:
+                self.reasons.add("external read budget")
+                return
             except (CapabilityDenied, SourceError):
                 self.reasons.add("unavailable ancestor ignore rules")
                 return
             if spec:
                 parents.append((base, spec))
             child = PurePosixPath(self.root).relative_to(parent).parts[0]
-            subdir = str(parent / child)
-            ignored = False
-            for directory, rules in parents:
-                decision = rules.check_file(str(PurePosixPath(subdir).relative_to(directory)) + "/").include
-                if decision is not None:
-                    ignored = decision
-            if ignored:
+            if self._ignored(parent / child, directory=True, rules=parents):
+                self.reasons.add("search root is ignored")
                 return
         pending = [self._entries(self.root, parents)]
         while pending:
@@ -249,50 +306,70 @@ class WorkspaceSearch:
             else:
                 yield entry.path, entry.size_bytes
 
+    def _read_search_text(self, path: str, size: int | None) -> str | None:
+        ceiling = self.limits.filesystem_read_hard_limit_bytes
+        if size is not None and size > ceiling:
+            self.reasons.add("file exceeds the Host read limit")
+            return None
+        if self.remaining_bytes <= 0 or (size is not None and size > self.remaining_bytes and self.last):
+            self.reasons.add("scan byte limit reached")
+            self.more = True
+            return None
+        scan_limit = min(self.remaining_bytes, ceiling)
+        try:
+            budget = _read_limit(self.resources, self.pid, scan_limit)
+            if size is not None and size > budget and budget < scan_limit:
+                raise ResourceLimitExceeded("file exceeds remaining external read budget")
+            raw = self.fs.read_bytes(self.pid, path, cwd=".", max_bytes=budget)
+        except ResourceLimitExceeded:
+            self.reasons.add("external read budget")
+            return None
+        except (CapabilityDenied, NotFound):
+            self.reasons.add("access restricted or file disappeared")
+            return None
+        self.remaining_bytes -= raw.bytes_read
+        if raw.truncated:
+            reason = "file exceeds the Host read limit" if budget == ceiling else "file exceeded scan byte limit"
+            self.reasons.add("external read budget" if budget < scan_limit else reason)
+            return None
+        try:
+            if b"\0" in raw.content:
+                self.reasons.add("binary files skipped")
+                return None
+            return raw.content.decode("utf-8")
+        except UnicodeDecodeError:
+            self.reasons.add("non-UTF-8 files skipped")
+            return None
+
     def _hits(self, path: str, size: int | None, skip_lines: int) -> Iterator[dict]:
-        if not self.capabilities.check(self.pid, self.fs.resource_for(path), "read"):
+        resource = self.fs.resource_for(path)
+        if self.capabilities.permission_policy(self.pid, resource, "read") != self.capabilities.ALWAYS_ALLOW:
             self.reasons.add("access restricted")
             return
         if not self.grep:
             yield {"path": relpath(path, self.cwd)}
             return
-        ceiling = self.limits.filesystem_read_hard_limit_bytes
-        if size is not None and size > ceiling:
-            self.reasons.add("file exceeds the Host read limit")
+        content = self._read_search_text(path, size)
+        if content is None:
             return
-        if self.remaining_bytes <= 0 or (size is not None and size > self.remaining_bytes and self.last):
-            self.reasons.add("scan byte limit reached")
-            self.more = True
-            return
-        budget = min(self.remaining_bytes, ceiling)
-        try:
-            raw = self.fs.read_bytes(self.pid, path, cwd=".", max_bytes=budget)
-        except (CapabilityDenied, NotFound):
-            self.reasons.add("access restricted or file disappeared")
-            return
-        self.remaining_bytes -= raw.bytes_read
-        if raw.truncated:
-            self.reasons.add("file exceeds the Host read limit" if budget == ceiling else "file exceeded scan byte limit")
-            return
-        try:
-            if b"\0" in raw.content:
-                self.reasons.add("binary files skipped")
-                return
-            content = raw.content.decode("utf-8")
-        except UnicodeDecodeError:
-            self.reasons.add("non-UTF-8 files skipped")
-            return
-        for number, row in enumerate(content.splitlines(), 1):
+        for number, row in enumerate(source_lines(content), 1):
             if number <= skip_lines:
                 continue
             remaining = self.deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError
+            row = row.removesuffix("\r\n") if row.endswith("\r\n") else row.removesuffix("\n")
             if self.expression.search(row, timeout=remaining):
                 preview, shortened = bounded_text(row, self.limits.coding_line_preview_chars)
                 yield {"path": relpath(path, self.cwd), "line": number, "text": preview, "truncated": shortened}
 
     def run(self) -> dict:
+        # A one-shot approval can resume one operation, not an entire walk.
+        # Leave it available for a single-path read and report partial coverage.
+        with reusable_capabilities_only():
+            return self._run_page()
+
+    def _run_page(self) -> dict:
         hits = []
         previous = self.args.cursor
         limit = min(self.args.limit, self.limits.coding_search_page_size)
