@@ -4340,18 +4340,7 @@ class LLMProcessExecutor:
             except _LLMReleaseApprovalRequired as exc:
                 return self._wait_for_llm_release(pid, exc, prepared.get("materialization_id"),
                                                   prepared.get("represented_through_event_id"))
-            materialization_id = prepared.get("materialization_id")
-            if not materialization_id and claimed.get("llm_operation_id"):
-                # Pending requests written before the manifest ID was retained.
-                links = self._evidence.list_operation_evidence(operation_ids=[claimed["llm_operation_id"]],
-                                                               evidence_types=["context_manifest"])
-                if len(links) == 1:
-                    materialization_id = links[0].evidence_id
-            manifest = self._evidence.get_context_materialization_manifest(materialization_id) if materialization_id else None
-            self._acknowledge_prompt_delivery(
-                self._process.get(pid), manifest.objects if manifest and manifest.pid == pid else [],
-                prepared["request_messages"], prepared.get("represented_through_event_id"),
-            )
+            self._acknowledge_resumed_prompt_delivery(pid, claimed, prepared)
             return await self._dispatch_resumed_llm_release_completion(
                 pid,
                 claimed,
@@ -4359,6 +4348,23 @@ class LLMProcessExecutor:
             )
         finally:
             self._data_flow.reset(flow_token)
+
+    def _acknowledge_resumed_prompt_delivery(
+        self, pid: str, claimed: dict[str, Any], prepared: dict[str, Any],
+    ) -> None:
+        materialization_id = prepared.get("materialization_id")
+        if not materialization_id and claimed.get("llm_operation_id"):
+            # Pending requests written before the manifest ID was retained.
+            links = self._evidence.list_operation_evidence(
+                operation_ids=[claimed["llm_operation_id"]], evidence_types=["context_manifest"],
+            )
+            if len(links) == 1:
+                materialization_id = links[0].evidence_id
+        manifest = self._evidence.get_context_materialization_manifest(materialization_id) if materialization_id else None
+        self._acknowledge_prompt_delivery(
+            self._process.get(pid), manifest.objects if manifest and manifest.pid == pid else [],
+            prepared["request_messages"], prepared.get("represented_through_event_id"),
+        )
 
     async def _dispatch_resumed_llm_release_completion(
         self,

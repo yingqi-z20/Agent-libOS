@@ -13,7 +13,7 @@ from pathlib import PurePosixPath
 from posixpath import relpath
 import re
 import time
-from typing import Any, Iterator
+from typing import Any, Iterator, TYPE_CHECKING
 
 import regex
 from pathspec import GitIgnoreSpec
@@ -28,6 +28,9 @@ from agent_libos.tools.coding_search_patterns import (
     IgnoreRuleLimit,
     grep_expression,
 )
+
+if TYPE_CHECKING:
+    from agent_libos.primitives.filesystem import DirectoryReadResult
 
 
 class SourceError(ValidationError):
@@ -286,7 +289,9 @@ class WorkspaceSearch:
     def _checkpoint(self, path: str, line: int | None = None) -> None:
         self.last = {"query": self.query, "path": path, "line": line}
 
-    def _listing(self, directory: str, start: str, inclusive: bool, window_size: int) -> tuple[Any, bool]:
+    def _listing(
+        self, directory: str, start: str, inclusive: bool, window_size: int,
+    ) -> tuple[DirectoryReadResult, bool]:
         if time.monotonic() >= self.deadline:
             raise TimeoutError
         if self.entries_left <= 0:
@@ -312,7 +317,7 @@ class WorkspaceSearch:
             self.reasons.add("directory scan limit")
         return listing, budget_limited
 
-    def _directory_windows(self, directory: str, start: str, inclusive: bool) -> Iterator[Any]:
+    def _directory_windows(self, directory: str, start: str, inclusive: bool) -> Iterator[DirectoryReadResult]:
         paged = self.fs.supports_directory_paging
         window_size = self.result_limit if paged else self.entries_left
         while True:
@@ -338,18 +343,25 @@ class WorkspaceSearch:
             # Sparse matches benefit from wider windows after the first one.
             window_size = min(window_size * 2, self.limits.directory_entry_limit)
 
+    def _listed_ignore_file(self, listing: DirectoryReadResult, start: str) -> bool | None:
+        """Return whether .gitignore is a file, or None if this window cannot tell."""
+        for entry in listing.entries:
+            if entry.name == ".gitignore":
+                return entry.kind == "file"
+        if not start and not listing.truncated:
+            return False
+        if (self.fs.supports_directory_paging and listing.has_more_entries and start < ".gitignore"
+                and any(entry.name > ".gitignore" for entry in listing.entries)):
+            return False
+        return None
+
     def _entries(
         self, directory: str, parents: list, start: str = "", inclusive: bool = False
     ) -> Iterator[tuple[Any, list]]:
         try:
             windows = self._directory_windows(directory, start, inclusive)
             first = next(windows)
-            covers_ignore = ((not start and not first.truncated) or
-                             (self.fs.supports_directory_paging and first.has_more_entries
-                              and start < ".gitignore" and any(e.name > ".gitignore" for e in first.entries)))
-            absent = False if covers_ignore else None
-            known = next((e.kind == "file" for e in first.entries if e.name == ".gitignore"), absent)
-            rules = self._ignore_rules(directory, known)
+            rules = self._ignore_rules(directory, self._listed_ignore_file(first, start))
             stack = [*parents, (directory, rules)] if rules else parents
             for listing in chain((first,), windows):
                 for entry in sorted(listing.entries, key=lambda item: item.name):

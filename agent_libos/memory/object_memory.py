@@ -2489,13 +2489,12 @@ class ObjectMemoryManager:
             else:
                 rendered = self._render_feedback_stub(obj, stub_reason)
                 transform = "compacted"
-            tokens = estimate_tokens(rendered)
             if (
                 policy == "working_set"
                 and stub_reason is None
                 and obj.type in _WORKING_SET_FEEDBACK_TYPES
                 and not pinned_input
-                and protected_tokens + tokens > budget_tokens
+                and protected_tokens + estimate_tokens(rendered) > budget_tokens
             ):
                 # This result cannot fit even without competing feedback or
                 # plans. Keep a retrievable receipt instead of hiding the
@@ -2505,49 +2504,57 @@ class ObjectMemoryManager:
                     obj, "token_budget", budget_tokens=max(0, budget_tokens - total),
                 )
                 transform = "compacted"
-                tokens = estimate_tokens(rendered)
-            excerpt_chars = None
-            omission = "token_budget"
-            scoped_guide = (preferred_oids is not None and obj.type == ObjectType.MESSAGE
-                            and obj.provenance.created_from_action == "coding.project_guidance"
-                            and isinstance(obj.payload, dict) and obj.payload.get("role") == "project_guidance"
-                            and obj.payload.get("scope") != "."
-                            and isinstance(obj.payload.get("content"), str) and bool(obj.payload["content"]))
-            if scoped_guide and tokens > budget_tokens:
-                excerpt = self._fit_guidance_excerpt(obj, budget_tokens)
-                if excerpt is not None:
-                    rendered, excerpt_chars = excerpt
-                    transform = "project_guidance_excerpt"
-                    tokens = estimate_tokens(rendered)
-                else:
-                    omission = "guidance_window_too_small"
+            rendered, entry = self._fit_context_candidate(
+                obj, rendered, transform, budget_tokens=budget_tokens, remaining_tokens=budget_tokens - total,
+                allow_guidance_excerpt=preferred_oids is not None,
+            )
             rendered_by_oid[obj.oid] = rendered
-            if total + tokens > budget_tokens:
+            manifest_by_oid[obj.oid] = entry
+            if entry["disposition"] == "omitted":
                 omitted.append(obj.oid)
-                manifest_by_oid[obj.oid] = self._manifest_entry(
-                    obj, disposition="omitted", reason=omission,
-                    transform=transform, rendered=rendered,
-                )
                 continue
             selected_oids.add(obj.oid)
-            total += tokens
+            total += entry["tokens"]
             selected_message_fingerprints.update(message_fingerprints)
             if pinned_input or obj.type in {
                 ObjectType.GOAL, ObjectType.CONSTRAINT, ObjectType.HUMAN_DECISION,
             }:
-                protected_tokens += tokens
-            manifest_by_oid[obj.oid] = self._manifest_entry(
-                obj, disposition="included", reason="selected",
-                transform=transform, rendered=rendered,
-            )
-            if scoped_guide:
-                manifest_by_oid[obj.oid]["guidance_payload_sha256"] = object_payload_sha256(obj.payload)
-            if excerpt_chars is not None:
-                manifest_by_oid[obj.oid]["excerpt_chars"] = excerpt_chars
-                manifest_by_oid[obj.oid]["excerpt_sha256"] = object_payload_sha256(
-                    self.prompt_payload(obj, excerpt_chars=excerpt_chars)
-                )
+                protected_tokens += entry["tokens"]
         return rendered_by_oid, selected_oids, total
+
+    def _fit_context_candidate(
+        self, obj: AgentObject, rendered: str, transform: str, *,
+        budget_tokens: int, remaining_tokens: int, allow_guidance_excerpt: bool,
+    ) -> tuple[str, dict[str, Any]]:
+        """Size guidance against the full window, then select against the remaining space."""
+        scoped_guide = (
+            allow_guidance_excerpt and obj.type == ObjectType.MESSAGE
+            and obj.provenance.created_from_action == "coding.project_guidance"
+            and isinstance(obj.payload, dict) and obj.payload.get("role") == "project_guidance"
+            and obj.payload.get("scope") != "."
+            and isinstance(obj.payload.get("content"), str) and bool(obj.payload["content"])
+        )
+        excerpt_chars = None
+        omission = "token_budget"
+        if scoped_guide and estimate_tokens(rendered) > budget_tokens:
+            excerpt = self._fit_guidance_excerpt(obj, budget_tokens)
+            if excerpt is None:
+                omission = "guidance_window_too_small"
+            else:
+                rendered, excerpt_chars = excerpt
+                transform = "project_guidance_excerpt"
+
+        entry = self._manifest_entry(
+            obj, disposition="included", reason="selected", transform=transform, rendered=rendered,
+        )
+        if entry["tokens"] > remaining_tokens:
+            entry.update(disposition="omitted", reason=omission)
+        elif scoped_guide:
+            entry["guidance_payload_sha256"] = object_payload_sha256(obj.payload)
+            if excerpt_chars is not None:
+                entry["excerpt_chars"] = excerpt_chars
+                entry["excerpt_sha256"] = object_payload_sha256(self.prompt_payload(obj, excerpt_chars=excerpt_chars))
+        return rendered, entry
 
     def _fit_guidance_excerpt(self, obj: AgentObject, budget: int) -> tuple[str, int] | None:
         # The surrounding Object and JSON escaping count against the same budget

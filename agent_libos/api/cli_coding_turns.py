@@ -228,17 +228,7 @@ class CliCodingTurns:
             refs = dict(self.history.refs(turn.id))
             if turn.status == "awaiting_input" and refs.get("wait_generation") == str(p.state_generation):
                 return turn
-            for wait, message in self._external_wakes(pid, refs.get("sealed_at", turn.created_at)):
-                if turn.status == "awaiting_input":
-                    if refs.get("handoff_wait") != wait.record_id:
-                        continue
-                else:
-                    handoff = self.evidence.handoff_at(turn, wait, generation=wait.decision.get("state_generation"))
-                    if not handoff:
-                        continue
-                    self._seal(turn, "awaiting_input", handoff, historical=True)
-                turn = self.history.record_cli_wake(turn, message.message_id, message.created_at)
-                refs = dict(self.history.refs(turn.id))
+            turn = self._reconcile_external_wakes(pid, turn, refs)
             if turn.status == "awaiting_input":
                 return turn
             refs = self.evidence.boundary(turn, p)
@@ -247,6 +237,20 @@ class CliCodingTurns:
             status = p.status.value if p.status in _TERMINAL else "awaiting_input"
             self._seal(turn, status, refs)
             return self.history.get_turn(turn.id)
+
+    def _reconcile_external_wakes(self, pid: str, turn: Turn, refs: dict[str, str]) -> Turn:
+        for wait, message in self._external_wakes(pid, refs.get("sealed_at", turn.created_at)):
+            if turn.status == "awaiting_input":
+                if refs.get("handoff_wait") != wait.record_id:
+                    continue
+            else:
+                handoff = self.evidence.handoff_at(turn, wait, generation=wait.decision.get("state_generation"))
+                if not handoff:
+                    continue
+                self._seal(turn, "awaiting_input", handoff, historical=True)
+            turn = self.history.record_cli_wake(turn, message.message_id, message.created_at)
+            refs = dict(self.history.refs(turn.id))
+        return turn
 
     def _seal(self, turn: Turn, status: str, refs: list[tuple[str, str]], *, historical: bool = False) -> None:
         end = dict(refs)["sealed_at"]

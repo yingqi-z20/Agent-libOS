@@ -552,6 +552,10 @@ def _turn_file_diff(path: str, before: Snapshot, after: Snapshot) -> str | None:
         return f"[baseline unavailable] {path}\n"
     if path not in after.files and (after.partial or after.git):
         return f"[final state unavailable] {path}\n"
+    return _turn_content_diff(path, before, after)
+
+
+def _turn_content_diff(path: str, before: Snapshot, after: Snapshot) -> str | None:
     old = before.files.get(path, after.clean_before.get(path))
     new = after.files.get(path)
     # Git stores the clean side as a blob. Match its representation only

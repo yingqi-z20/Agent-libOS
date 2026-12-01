@@ -39,6 +39,26 @@ def _guide_key(path: str) -> str:
     return str(PurePosixPath(path).with_name("AGENTS.md"))
 
 
+def _delivered_guidance(messages: list[dict[str, Any]]) -> Iterator[tuple[str, str]]:
+    # Both prompt layouts render Object payloads as key-sorted JSON. Hash
+    # the whole labeled excerpt, including version and truncation, even
+    # when the append-only context renders it across several lines.
+    decoder = json.JSONDecoder()
+    for message in messages:
+        text = message.get("content")
+        if message.get("role") != "user" or not isinstance(text, str):
+            continue
+        for match in _GUIDANCE_PAYLOAD_START.finditer(text):
+            try:
+                payload, _ = decoder.raw_decode(text, match.start())
+                if payload.get("role") != "project_guidance" or not isinstance(payload.get("path"), str):
+                    continue
+                digest = object_payload_sha256(payload)
+            except (ValueError, RecursionError):
+                continue
+            yield payload["path"], digest
+
+
 @dataclass(frozen=True)
 class _Published:
     oid: str
@@ -135,27 +155,13 @@ class CodingGuidance:
                     expected[guide.payload_sha256] = guide.payload_sha256
             if not expected:
                 return
-            # Both prompt layouts render Object payloads as key-sorted JSON.
-            # Match the whole labeled excerpt, including version and truncation,
-            # even when the append-only context renders it across several lines.
-            decoder = json.JSONDecoder()
-            for message in messages:
-                text = message.get("content")
-                if message.get("role") != "user" or not isinstance(text, str):
-                    continue
-                for match in _GUIDANCE_PAYLOAD_START.finditer(text):
-                    try:
-                        payload, _ = decoder.raw_decode(text, match.start())
-                        if payload.get("role") != "project_guidance" or not isinstance(payload.get("path"), str):
-                            continue
-                        digest = expected.get(object_payload_sha256(payload))
-                    except (ValueError, RecursionError):
-                        continue
-                    if digest:
-                        path = _guide_key(payload["path"])
-                        active = index.published.get(path)
-                        if active is None or active.payload_sha256 == digest:
-                            index.reviewed[path] = digest
+            for delivered_path, excerpt_digest in _delivered_guidance(messages):
+                digest = expected.get(excerpt_digest)
+                if digest:
+                    path = _guide_key(delivered_path)
+                    active = index.published.get(path)
+                    if active is None or active.payload_sha256 == digest:
+                        index.reviewed[path] = digest
 
     def root(self, pid: str) -> bool:
         with self._process_locks.hold(pid):
