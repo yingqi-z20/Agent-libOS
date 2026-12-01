@@ -7,8 +7,10 @@ from typing import TYPE_CHECKING
 
 from agent_libos.llm.interactive import waiting_for_input
 from agent_libos.models.human import is_committed_output
-from agent_libos.models import AgentProcess, HumanRequest, OperationRecord, ProcessMessageStatus
+from agent_libos.models import AgentProcess, AuditRecord, HumanRequest, OperationRecord, ProcessMessageStatus
+from agent_libos.utils.ids import utc_now
 from .history import History, Turn
+from .workspace import LabeledText, Snapshot, turn_diff
 
 if TYPE_CHECKING:
     from agent_libos import Runtime
@@ -44,20 +46,28 @@ class TurnEvidence:
     def handoff(self, turn: Turn, process: AgentProcess) -> list[tuple[str, str]]:
         if not waiting_for_input(process, self._human, self._input_channel):
             return []
-        last_input_at = self._last_input(turn)
         waits = self._evidence.list_audit(actor=process.pid, action="process.message.wait", limit=1)
-        if not waits or waits[0].timestamp < last_input_at:
+        if not waits:
             return []
         wait = waits[0]
         if (wait.decision.get("filters") != process.wait_state.filters or wait.decision.get("include_acked")
                 or wait.decision.get("state_generation", process.state_generation) != process.state_generation):
             return []
-        requests = self._requests.list(pid=process.pid, human=self._human, status="delivered",
+        return self.handoff_at(turn, wait, generation=process.state_generation)
+
+    def handoff_at(self, turn: Turn, wait: AuditRecord, *, generation: int | None) -> list[tuple[str, str]]:
+        last_input_at = self._last_input(turn)
+        if wait.timestamp < last_input_at:
+            return []
+        requests = self._requests.list(pid=turn.pid, human=self._human, status="delivered",
                                        newest=True, limit=self._limit, created_through=wait.timestamp)
-        for request in self._requests_in_window(process.pid, requests, last_input_at, wait.timestamp):
+        for request in self._requests_in_window(turn.pid, requests, last_input_at, wait.timestamp):
             if is_committed_output(request) and request.payload.get("channel") == self._output_channel:
-                return [("handoff_output", request.request_id), ("handoff_wait", wait.record_id),
-                        ("wait_generation", str(process.state_generation)), ("sealed_at", wait.timestamp)]
+                refs = [("handoff_output", request.request_id), ("handoff_wait", wait.record_id),
+                        ("sealed_at", wait.timestamp)]
+                if generation is not None:
+                    refs.append(("wait_generation", str(generation)))
+                return refs
         return []
 
     def boundary(self, turn: Turn, process: AgentProcess) -> list[tuple[str, str]]:
@@ -72,6 +82,18 @@ class TurnEvidence:
         if sealed or not turn.pid:
             return sealed
         return dict(self.boundary(turn, self._process.get(turn.pid))).get("sealed_at")
+
+    def patch(self, turn: Turn, pids: list[str], before: Snapshot | None, after: Snapshot | None,
+              *, through: str | None = None) -> LabeledText:
+        if before is None or after is None or not (before.git and after.git):
+            return turn_diff(before, after)
+        read_events = getattr(self._evidence, "list_file_mutation_events", None)
+        if read_events is None:
+            return turn_diff(before, after, receipts_truncated=True)
+        events = read_events(
+            pids, since=turn.created_at, through=through or utc_now(), limit=self._limit + 1,
+        )
+        return turn_diff(before, after, write_events=events[:self._limit], receipts_truncated=len(events) > self._limit)
 
     def _delivered_in_window(self, pid: str, start: str, end: str) -> set[str]:
         ids = set()

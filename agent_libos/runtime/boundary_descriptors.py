@@ -45,6 +45,8 @@ PRIMITIVE_BOUNDARIES = (
     boundary("git", "read_commit_file", "primitive", "runtime.git.read_commit_file", "pid", "pid"),
     boundary("git", "read_commit_files", "primitive", "runtime.git.read_commit_files", "pid", "pid"),
     boundary("git", "worktree_crlf_paths", "primitive", "runtime.git.worktree_crlf_paths", "pid", "pid"),
+    boundary("git", "worktree_encodings", "primitive", "runtime.git.worktree_encodings", "pid", "pid"),
+    boundary("git", "worktree_ident_paths", "primitive", "runtime.git.worktree_ident_paths", "pid", "pid"),
     boundary("git", "worktree_tracks_file_mode", "primitive", "runtime.git.worktree_tracks_file_mode", "pid", "pid"),
     boundary("git", "log", "primitive", "runtime.git.log", "pid", "pid"),
     boundary("git", "show", "primitive", "runtime.git.show", "pid", "pid"),

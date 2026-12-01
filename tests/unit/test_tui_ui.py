@@ -549,10 +549,10 @@ def test_stale_file_search_cannot_repopulate_inline_choices(change) -> None:
             if query == "a":
                 started.set()
                 release.wait(5)
-                return ["private-old-name"]
-            return ["fresh"] if query else []
+                return {"paths": ["private-old-name"], "truncated": True}
+            return {"paths": ["fresh"] if query else [], "truncated": False}
 
-        bench.files = search
+        bench.file_choices = search
         app = WorkbenchApp(bench, language="en")
         async with app.run_test() as pilot:
             await pilot.pause()
@@ -572,6 +572,24 @@ def test_stale_file_search_cannot_repopulate_inline_choices(change) -> None:
             await app.workers.wait_for_complete()
             assert [c.key for c in app.prompt.matches] == (["fresh"] if change == "query" else [])
             assert "private-old-name" not in app.composer.text
+            assert "Search incomplete" not in str(app.prompt.note.content)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("paths", [[], ["src/parser.py"]])
+def test_file_picker_marks_partial_searches_even_with_no_matches(paths: list[str]) -> None:
+    async def scenario():
+        bench = WorkbenchFixture()
+        app = WorkbenchApp(bench, language="en")
+        with patch.object(bench, "file_choices", return_value={"paths": paths, "truncated": True}):
+            async with app.run_test() as pilot:
+                await app.workers.wait_for_complete()
+                await pilot.press("@")
+                await app.workers.wait_for_complete()
+                assert [choice.key for choice in app.prompt.matches] == paths
+                assert "Search incomplete" in str(app.prompt.note.content)
+                assert "No matches" not in str(app.prompt.note.content)
 
     asyncio.run(scenario())
 
@@ -652,7 +670,7 @@ def test_denied_file_presentation_removes_previous_review_and_hides_provider_det
         bench = WorkbenchFixture()
         bench.set_trust(False)
         app = WorkbenchApp(bench, language="en")
-        with patch.object(bench, "files", side_effect=CapabilityDenied("private-path")) as search:
+        with patch.object(bench, "file_choices", side_effect=CapabilityDenied("private-path")) as search:
             async with app.run_test(size=(120, 32)) as pilot:
                 await pilot.pause()
                 await pilot.press("@")
@@ -865,23 +883,26 @@ def test_long_command_output_shows_its_tail_until_expanded() -> None:
     async def scenario():
         bench = WorkbenchFixture()
         output = "\n".join(f"line {i}" for i in range(20))
-        command = {"id": "c", "kind": "command", "title": "succeeded",
-                   "text": f"$ pytest -q\ncwd: .  exit: 1\n{output}"}
+        command = {"id": "c", "kind": "command", "title": "completed", "exit_code": 1,
+                   "text": f"$ python -c 'print(1)\nraise SystemExit(1)'\ncwd: .  exit: 1\n{output}"}
         bench.state.update(has_history=True, items=[command])
         app = WorkbenchApp(bench, language="en")
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             block = app.query_one(CommandBlock)
-            assert str(block.head.content) == "✗ $ pytest -q  ·  exit 1"
+            assert str(block.head.content) == "✗ $ python -c 'print(1)  ·  exit 1"
             body = str(block.body.content).splitlines()
-            assert body[0] == "(13 earlier lines · enter to expand)" and body[1:] == [f"line {i}" for i in range(12, 20)]
+            assert body[0] == "(14 earlier lines · enter to expand)" and body[1:] == [f"line {i}" for i in range(12, 20)]
             block.focus()
             await pilot.press("enter")
-            assert str(block.body.content).splitlines()[0] == "cwd: .  exit: 1"
+            assert str(block.body.content).splitlines()[:2] == ["raise SystemExit(1)'", "cwd: .  exit: 1"]
             bench.state["items"][0] = dict(command, text=command["text"] + "\nline 20")
             await app.refresh_view()
             assert app.query_one(CommandBlock) is block and block.expanded
             assert str(block.body.content).splitlines()[-1] == "line 20"
+            bench.state["items"][0] = dict(command, text="…", exit_code=None)
+            await app.refresh_view()
+            assert str(block.head.content) == "? Command  ·  Exit code unavailable"
 
     asyncio.run(scenario())
 

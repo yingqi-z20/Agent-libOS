@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
 import json
 import os
@@ -114,8 +115,9 @@ print(json.dumps({key: implementation(test) for key, test in discover().items()}
 def _new_test_ids(before: dict[str, str | None] | None, after: dict[str, str | None] | None) -> list[str]:
     if before is None or after is None:
         return []
-    baseline = set(before.values())
-    if None in baseline:
+    # Moving a test is fine, but every baseline implementation must survive.
+    baseline = Counter(before.values())
+    if None in baseline or not baseline <= Counter(after.values()):
         return []
     return sorted(key for key in after.keys() - before.keys() if after[key] and after[key] not in baseline)
 

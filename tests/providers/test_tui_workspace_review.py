@@ -11,11 +11,14 @@ from types import SimpleNamespace
 import pytest
 
 from agent_libos import Runtime
+from agent_libos.api.tui.history import Turn
+from agent_libos.api.tui.turn_evidence import TurnEvidence
 from agent_libos.api.tui.workspace import (
     capture_snapshot, mention_for_path, resolve_mentions, search_files, turn_diff, workspace_diff,
 )
 from agent_libos.models.exceptions import CapabilityDenied, GitError, ValidationError
 from agent_libos.substrate import LocalResourceProviderSubstrate
+from agent_libos.utils.ids import utc_now
 
 
 @pytest.fixture
@@ -68,6 +71,94 @@ def test_only_prose_references_attach_files_and_sentence_punctuation_is_optional
     ]
     assert all(mention_for_path("name" + mark) == f'@"name{mark}"' for mark in ".?!:")
     assert resolve_mentions(runtime, pid, "```python\n@unclosed") == []
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="requires git")
+def test_turn_receipts_identify_ignored_file_without_reading_its_contents(project, monkeypatch):
+    root, runtime, pid = project
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    (root / ".gitignore").write_text("*.local\n")
+    subprocess.run(["git", "add", ".gitignore"], cwd=root, check=True)
+    subprocess.run(["git", "-c", "user.name=Host", "-c", "user.email=host@example.test",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", "init"], cwd=root, check=True)
+    runtime.filesystem.grant_workspace(pid, ["write", "delete"], issued_by="host")
+    runtime.filesystem.write_text(pid, "previous.local", "previous turn")
+    turn = Turn("turn", "session", "profile", "agent", pid, "running", utc_now())
+    before = capture_snapshot(runtime, pid)
+    runtime.filesystem.write_text(pid, "project.local", "private file body")
+    runtime.filesystem.delete_file(pid, "previous.local")
+    other = runtime.process.spawn(goal="unrelated")
+    runtime.filesystem.grant_workspace(other, ["write"], issued_by="host")
+    runtime.filesystem.write_text(other, "other.local", "unrelated")
+    cutoff = utc_now()
+    runtime.filesystem.write_text(pid, "later.local", "later turn")
+    monkeypatch.setattr(runtime.filesystem, "read_bytes", lambda *a, **kw: pytest.fail("ignored bytes read"))
+    after = capture_snapshot(runtime, pid, baseline=before)
+    patch = TurnEvidence(runtime, None).patch(turn, [pid], before, after, through=cutoff)
+    assert patch.text.splitlines() == [
+        "[recorded file operation, baseline unavailable] previous.local",
+        "[recorded file operation, baseline unavailable] project.local",
+    ]
+    events = runtime.uow.evidence.list_file_mutation_events([pid], since=turn.created_at, through=cutoff, limit=1)
+    event, = events
+    secret = {**event.payload["data_labels"], "sensitivity": "secret"}
+    labeled = replace(event, payload={**event.payload, "data_labels": secret})
+    assert turn_diff(before, after, write_events=[labeled]).flow.labels.sensitivity.value == "secret"
+    unlabeled = replace(event, payload={"path": "hidden.local"})
+    assert turn_diff(before, after, write_events=[unlabeled]).text == "[partial file operation receipts]\n"
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="requires git")
+@pytest.mark.parametrize("ident", ["ident", "ident=set"])
+def test_turn_compares_literal_worktree_when_committing_dirty_ident_file(project, ident):
+    root, runtime, pid = project
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=Host", "-c", "user.email=host@example.test",
+                        "-c", "commit.gpgsign=false", *args], cwd=root, check=True, capture_output=True)
+    git("init", "-q")
+    (root / ".gitattributes").write_text(f"*.txt {ident}\n")
+    file = root / "sample.txt"
+    file.write_bytes(b"$Id$\nfirst\n" if ident == "ident" else b"$Id: literal $\nfirst\n")
+    git("add", ".")
+    git("commit", "-qm", "initial")
+    file.unlink()
+    git("checkout", "--", "sample.txt")
+    assert b"$Id:" in file.read_bytes()
+    file.write_bytes(file.read_bytes() + b"already present\n")
+    before = capture_snapshot(runtime, pid)
+    git("add", "sample.txt")
+    git("commit", "-qm", "existing edit")
+    assert turn_diff(before, capture_snapshot(runtime, pid, baseline=before)).text == "[no changes]"
+    # Real edits from this interval are visible even when the final tree is clean.
+    file.write_bytes(file.read_bytes() + b"new line\n")
+    git("add", "sample.txt")
+    git("commit", "-qm", "new edit")
+    text = turn_diff(before, capture_snapshot(runtime, pid, baseline=before)).text
+    assert "+new line\n" in text and "-$Id" not in text
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="requires git")
+@pytest.mark.parametrize("ident", ["ident", "ident=set"])
+def test_clean_ident_file_shows_ordinary_edits_in_turn_diff(project, ident):
+    root, runtime, pid = project
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=Host", "-c", "user.email=host@example.test",
+                        "-c", "commit.gpgsign=false", *args], cwd=root, check=True, capture_output=True)
+    git("init", "-q")
+    (root / ".gitattributes").write_text(f"*.txt {ident}\n")
+    file = root / "sample.txt"
+    keyword = b"$Id$" if ident == "ident" else b"$Id: literal $"
+    file.write_bytes(keyword + b" header\n")
+    git("add", ".")
+    git("commit", "-qm", "initial")
+    file.unlink()
+    git("checkout", "--", "sample.txt")
+    original = file.read_bytes()
+    assert b"$Id:" in original
+    before = capture_snapshot(runtime, pid)
+    file.write_bytes(original.replace(b"header", b"edited header") + b"real change\n")
+    patch = turn_diff(before, capture_snapshot(runtime, pid, baseline=before)).text
+    assert "+real change\n" in patch and f"+{keyword.decode()} edited header\n" in patch
 
 
 @pytest.mark.skipif(not shutil.which("git"), reason="requires git")

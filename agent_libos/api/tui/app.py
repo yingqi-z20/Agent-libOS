@@ -39,6 +39,7 @@ from .ui_transcript import (
 
 if TYPE_CHECKING:
     from .controller import Workbench
+    from .workspace import FileChoices
 
 __all__ = ["Activity", "Approval", "TurnDiff", "WorkbenchApp", "conversation_rows"]
 
@@ -305,8 +306,8 @@ class WorkbenchApp(App[None]):
             self.review = DiffReview(self.t)
             yield self.review
 
-    async def search_files(self, query: str) -> list[str]:
-        return await self.call(self.controller.files, query)
+    async def search_files(self, query: str) -> FileChoices:
+        return await self.call(self.controller.file_choices, query)
 
     def on_mount(self) -> None:
         theme = getattr(self.controller.config.gui, "tui_theme", None)
@@ -708,8 +709,10 @@ class WorkbenchApp(App[None]):
             if session == self.state["session_id"] and self.composer.text == original:
                 self.composer.clear()
             self.send_intents.pop(session, None)
+            if session == self.state["session_id"] and self.state.get("has_newer"):
+                await self.call(self.controller.page_history, "latest")
             await self.refresh_view()
-            self.log_view.scroll_end(animate=False)
+            self.call_after_refresh(self.log_view.scroll_end, animate=False, immediate=True)
         except SubmissionNotStarted as exc:
             self.send_intents.pop(session, None)
             self.show_problem(exc.reason)

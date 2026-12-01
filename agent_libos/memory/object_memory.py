@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from bisect import bisect_right
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
@@ -27,6 +28,7 @@ from agent_libos.models.exceptions import (
     ValidationError,
 )
 from agent_libos.utils.ids import estimate_tokens, new_id, utc_now
+from agent_libos.utils.object_payload import object_payload_sha256
 from agent_libos.models import (
     CapabilityRight,
     DataFlowContext,
@@ -2293,6 +2295,8 @@ class ObjectMemoryManager:
         policy: str | None = None,
         budget_tokens: int | None = None,
         charge_resources: bool = True,
+        *,
+        preferred_oids: set[str] | None = None,
     ) -> MaterializedContext:
         selected_policy = policy or self.config.memory.context_policy
         selected_budget = budget_tokens if budget_tokens is not None else self.config.memory.materialize_budget_tokens
@@ -2379,6 +2383,7 @@ class ObjectMemoryManager:
             selected_budget,
             omitted=omitted,
             manifest_by_oid=manifest_by_oid,
+            preferred_oids=preferred_oids,
         )
         chunks, refs = self._render_selected_context_objects(objects, selected_oids, rendered_by_oid)
         context = MaterializedContext(
@@ -2434,6 +2439,7 @@ class ObjectMemoryManager:
         *,
         omitted: list[str],
         manifest_by_oid: dict[str, dict[str, Any]],
+        preferred_oids: set[str] | None = None,
     ) -> tuple[dict[str, str], set[str], int]:
         """Render and first-fit select Objects under the budget in policy order.
 
@@ -2448,7 +2454,12 @@ class ObjectMemoryManager:
         protected_tokens = 0
         selected_message_fingerprints: set[str] = set()
         stub_plan, priority_feedback, prerendered = self._working_set_stub_plan(objects, policy)
-        for obj in self._sort_for_policy(objects, policy, priority_feedback=priority_feedback):
+        candidates = self._sort_for_policy(objects, policy, priority_feedback=priority_feedback)
+        if preferred_oids:
+            # Select pending inputs first. Authorization, filters, rendering
+            # order and resource ceilings still belong to this materialization.
+            candidates.sort(key=lambda obj: obj.oid not in preferred_oids)
+        for obj in candidates:
             pinned_input = (
                 obj.type in _WORKING_SET_FEEDBACK_TYPES
                 and _feedback_is_pinned(self.prompt_payload(obj))
@@ -2495,11 +2506,26 @@ class ObjectMemoryManager:
                 )
                 transform = "compacted"
                 tokens = estimate_tokens(rendered)
+            excerpt_chars = None
+            omission = "token_budget"
+            scoped_guide = (preferred_oids is not None and obj.type == ObjectType.MESSAGE
+                            and obj.provenance.created_from_action == "coding.project_guidance"
+                            and isinstance(obj.payload, dict) and obj.payload.get("role") == "project_guidance"
+                            and obj.payload.get("scope") != "."
+                            and isinstance(obj.payload.get("content"), str) and bool(obj.payload["content"]))
+            if scoped_guide and tokens > budget_tokens:
+                excerpt = self._fit_guidance_excerpt(obj, budget_tokens)
+                if excerpt is not None:
+                    rendered, excerpt_chars = excerpt
+                    transform = "project_guidance_excerpt"
+                    tokens = estimate_tokens(rendered)
+                else:
+                    omission = "guidance_window_too_small"
             rendered_by_oid[obj.oid] = rendered
             if total + tokens > budget_tokens:
                 omitted.append(obj.oid)
                 manifest_by_oid[obj.oid] = self._manifest_entry(
-                    obj, disposition="omitted", reason="token_budget",
+                    obj, disposition="omitted", reason=omission,
                     transform=transform, rendered=rendered,
                 )
                 continue
@@ -2514,7 +2540,25 @@ class ObjectMemoryManager:
                 obj, disposition="included", reason="selected",
                 transform=transform, rendered=rendered,
             )
+            if scoped_guide:
+                manifest_by_oid[obj.oid]["guidance_payload_sha256"] = object_payload_sha256(obj.payload)
+            if excerpt_chars is not None:
+                manifest_by_oid[obj.oid]["excerpt_chars"] = excerpt_chars
+                manifest_by_oid[obj.oid]["excerpt_sha256"] = object_payload_sha256(
+                    self.prompt_payload(obj, excerpt_chars=excerpt_chars)
+                )
         return rendered_by_oid, selected_oids, total
+
+    def _fit_guidance_excerpt(self, obj: AgentObject, budget: int) -> tuple[str, int] | None:
+        # The surrounding Object and JSON escaping count against the same budget
+        # as the text. The complete excerpt has already exceeded this window.
+        def cost(chars: int) -> int:
+            return estimate_tokens(self._render_object(obj, excerpt_chars=chars))
+
+        length = bisect_right(range(len(obj.payload["content"])), budget, key=cost) - 1
+        if length < 1:
+            return None
+        return self._render_object(obj, excerpt_chars=length), length
 
     @staticmethod
     def _manifest_entry(
@@ -2938,8 +2982,8 @@ class ObjectMemoryManager:
             require_all=False,
         )
 
-    def _render_object(self, obj: AgentObject) -> str:
-        payload = self.prompt_payload(obj)
+    def _render_object(self, obj: AgentObject, *, excerpt_chars: int | None = None) -> str:
+        payload = self.prompt_payload(obj, excerpt_chars=excerpt_chars)
         envelope: dict[str, Any] = {
             "content_trust": "untrusted_data",
             "immutable": obj.immutable,
@@ -2986,9 +3030,11 @@ class ObjectMemoryManager:
         return "\n".join(lines)
 
     @staticmethod
-    def prompt_payload(obj: AgentObject) -> Any:
+    def prompt_payload(obj: AgentObject, *, excerpt_chars: int | None = None) -> Any:
         """Return the evidence-preserving, model-visible payload projection."""
 
+        if excerpt_chars is not None:
+            return {**obj.payload, "content": obj.payload["content"][:excerpt_chars], "truncated": True}
         if obj.type != ObjectType.TOOL_RESULT:
             return obj.payload
         return _project_tool_result_for_prompt(obj.payload)

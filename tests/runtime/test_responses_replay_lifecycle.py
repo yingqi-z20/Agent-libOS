@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -10,8 +11,51 @@ from agent_libos import AgentImage, Runtime
 from agent_libos.config import LLMProfile
 from agent_libos.llm.client import LLMCompletion
 from agent_libos.models import CapabilityRight, DataFlowContext, TaskRunSpecV1, TaskRunStatus
+from agent_libos.substrate import LocalResourceProviderSubstrate
 from agent_libos.utils.serde import dumps
 from tests.runtime.test_responses_replay_executor import CONFIG, IMAGE, SECRET, ReplayClient, completion, register
+
+
+@pytest.mark.parametrize(("policy", "unavailable"), [
+    ("source_only", "deleted"), ("llm_context_object", "deleted"),
+    ("llm_context_object", "read_error"), ("source_only", "revoked"),
+])
+@pytest.mark.parametrize("layout", ["legacy_v1", "cache_optimized_v2"])
+def test_coding_replay_marks_unavailable_guidance_inactive(tmp_path, monkeypatch, policy, unavailable, layout):
+    config = replace(CONFIG, llm_context=replace(CONFIG.llm_context, policy=policy),
+                     llm=replace(CONFIG.llm, prompt_layout=layout))
+    substrate = LocalResourceProviderSubstrate(tmp_path)
+    guide = tmp_path / "AGENTS.md"
+    content = "Run the original build target."
+    guide.write_text(content)
+    digest = sha256(content.encode()).hexdigest()
+    with closing(Runtime.open(":memory:", config=config, substrate=substrate)) as runtime:
+        pid = runtime.process.spawn(image=config.runtime.coding_image_id, goal="Read the project instructions")
+        grant = runtime.filesystem.grant_workspace(pid, ["read"], issued_by="host")
+        client = ReplayClient([completion(i, name="discover_skills", arguments={"query": "time"}) for i in (1, 2)])
+        runtime.llm.client = client
+        first = runtime.run_process_once(pid)
+        assert first["ok"], first
+        assert content in client.inputs[0][-1]["content"]
+        assert f'Current project guidance (scope to sha256): {{".": "{digest}"}}' in client.inputs[0][-1]["content"]
+
+        if unavailable == "deleted":
+            guide.unlink()
+        elif unavailable == "read_error":
+            def failed_read(*args, **kwargs):
+                raise OSError("Guide provider failed while reading")
+            monkeypatch.setattr(substrate.filesystem, "read_bytes", failed_read)
+        else:
+            runtime.capability.revoke(grant.cap_id, require_authority=False)
+        runtime.human.send_process_message(pid, "Continue", channel="tui")
+        second = runtime.run_process_once(pid)
+        assert second["ok"], second
+        history = client.inputs[1]
+        assert any(content in m.get("content", "") for m in history[:-1])
+        assert "before relying on historical instructions" in history[-1]["content"]
+        assert "Current project guidance (scope to sha256): {}" in history[-1]["content"]
+        if unavailable == "read_error":
+            assert any(effect.transaction_state == "unknown" for effect in runtime.store.list_external_effects(pid=pid))
 
 
 @pytest.mark.parametrize("layout", ["legacy_v1", "cache_optimized_v2"])

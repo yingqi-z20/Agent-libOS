@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping, TYPE_CHECKING
 
 from agent_libos.config import DEFAULT_CONFIG, AgentLibOSConfig
+from agent_libos.config.defaults import is_coding_image
 from agent_libos.skills import get_builtin_skill_catalog
 from agent_libos.models.exceptions import (
     CapabilityDenied,
@@ -159,6 +160,7 @@ from agent_libos.sdk import (
 from agent_libos.substrate import ProviderEffectNotStarted
 
 if TYPE_CHECKING:
+    from agent_libos.llm.interactive import ProjectGuidanceHook
     from agent_libos.capability.manager import CapabilityManager
     from agent_libos.human.manager import HumanObjectManager
     from agent_libos.llm.profiles import LLMProfileRegistry
@@ -432,13 +434,11 @@ class LLMProcessExecutor:
         task_runs: TaskRunLLMHook | None = None,
         host_semantic_result_observer: Callable[..., None] | None = None,
         file_resource_resolver: Callable[[str], str] | None = None,
-        load_project_guidance: Callable[[str], bool] | None = None,
-        scoped_guidance_revision: Callable[[str], object | None] | None = None,
+        project_guidance: "ProjectGuidanceHook | None" = None,
     ) -> None:
         self.config = config or DEFAULT_CONFIG
         self._file_resource_resolver = file_resource_resolver
-        self._load_project_guidance = load_project_guidance
-        self._scoped_guidance_revision = scoped_guidance_revision
+        self._project_guidance = project_guidance
         self._unit_of_work = unit_of_work
         self._processes = unit_of_work.processes
         self._objects = unit_of_work.objects
@@ -2084,6 +2084,17 @@ class LLMProcessExecutor:
             reopen_digest=reopen_digest,
         )
         system_prompt = build_system_prompt(image)
+        if self._project_guidance and is_coding_image(process.image_id, self.config.runtime.coding_image_id):
+            versions = self._project_guidance.current_versions(pid, context)
+            if versions is not None:
+                # Context Objects and native Responses history retain earlier
+                # excerpts. Make withdrawal explicit without copying their data.
+                user_prompt += (
+                    "\n\nApply only project_guidance excerpts whose scope and sha256 match the "
+                    "current snapshot below. For an unlisted scope, check its current AGENTS.md "
+                    "before relying on historical instructions."
+                    "\nCurrent project guidance (scope to sha256): " + json.dumps(versions, sort_keys=True)
+                )
         if coding_root(process, self.config.runtime.coding_image_id):
             system_prompt += "\n\n" + CODING_COMPLETION_CONTRACT
             conversation = conversation_for(pid)
@@ -2527,12 +2538,7 @@ class LLMProcessExecutor:
                 image_only_anchor=image_only_anchor,
                 task_run_requirement_binding=task_run_requirement_binding,
             )
-            # Cursor advancement is an acknowledgement that the projected
-            # batch reached a successfully recorded provider completion.  A
-            # precheck, release, or provider failure leaves the cursor in place
-            # so the next quantum cannot silently lose unseen events.
-            if represented_through_event_id is not None:
-                self._advance_event_cursor(pid, represented_through_event_id)
+            self._acknowledge_prompt_delivery(process, context.object_manifest, messages, represented_through_event_id)
             return await self._dispatch_completed_llm_action(
                 pid=pid,
                 completion=completion,
@@ -2544,7 +2550,7 @@ class LLMProcessExecutor:
         except _ContextManagementHandled as handled:
             return handled.result
         except _LLMReleaseApprovalRequired as exc:
-            return self._wait_for_llm_release(pid, exc)
+            return self._wait_for_llm_release(pid, exc, context.materialization_id, represented_through_event_id)
         except HumanApprovalRequired as exc:
             self._audit.record(
                 actor=pid,
@@ -2690,9 +2696,21 @@ class LLMProcessExecutor:
             volatile_payloads=self._provider_continuation_payloads,
         )
 
+    def _acknowledge_prompt_delivery(self, process: Any, manifest: list[dict[str, Any]],
+                                     messages: list[dict[str, Any]], last_event: str | None) -> None:
+        # A precheck, release, or provider failure leaves both the event
+        # cursor and scoped-guidance review pending for the next quantum.
+        if self._project_guidance and workspace_coding_process(process, self.config.runtime.coding_image_id):
+            included = {item["oid"]: item for item in manifest if item.get("disposition") == "included"}
+            digests = {oid: (item.get("excerpt_sha256", digest), digest) for oid, item in included.items()
+                       if (digest := item.get("guidance_payload_sha256"))}
+            self._project_guidance.record_model_delivery(process.pid, included, messages, guide_digests=digests)
+        if last_event is not None:
+            self._advance_event_cursor(process.pid, last_event)
+
     def _prepare_project_memory_view(self, pid: str, process: Any) -> Any:
-        if workspace_coding_process(process, self.config.runtime.coding_image_id) and self._load_project_guidance:
-            if self._load_project_guidance(pid):
+        if workspace_coding_process(process, self.config.runtime.coding_image_id) and self._project_guidance:
+            if self._project_guidance.root(pid):
                 process = self._process.get(pid)
         return self._ensure_process_memory_view(pid, process)
 
@@ -3329,7 +3347,7 @@ class LLMProcessExecutor:
         stop_reason = "completed"
         stopped_action: dict[str, Any] | None = None
         stopped_result: dict[str, Any] | None = None
-        revision = self._scoped_guidance_revision
+        revision = self._project_guidance.scoped_revision if self._project_guidance else None
         if revision and not workspace_coding_process(self._process.get(pid), self.config.runtime.coding_image_id):
             revision = None
         initial_revision = revision(pid) if revision else None
@@ -3779,8 +3797,12 @@ class LLMProcessExecutor:
         self,
         pid: str,
         exc: _LLMReleaseApprovalRequired,
+        materialization_id: str | None,
+        last_event: str | None,
     ) -> dict[str, Any]:
         prepared = dict(exc.prepared_request)
+        prepared["materialization_id"] = materialization_id
+        prepared["represented_through_event_id"] = last_event
         durable_action = (
             prepared
             if self.config.llm.persist_full_io
@@ -4316,7 +4338,20 @@ class LLMProcessExecutor:
                     _prepared_request=prepared,
                 )
             except _LLMReleaseApprovalRequired as exc:
-                return self._wait_for_llm_release(pid, exc)
+                return self._wait_for_llm_release(pid, exc, prepared.get("materialization_id"),
+                                                  prepared.get("represented_through_event_id"))
+            materialization_id = prepared.get("materialization_id")
+            if not materialization_id and claimed.get("llm_operation_id"):
+                # Pending requests written before the manifest ID was retained.
+                links = self._evidence.list_operation_evidence(operation_ids=[claimed["llm_operation_id"]],
+                                                               evidence_types=["context_manifest"])
+                if len(links) == 1:
+                    materialization_id = links[0].evidence_id
+            manifest = self._evidence.get_context_materialization_manifest(materialization_id) if materialization_id else None
+            self._acknowledge_prompt_delivery(
+                self._process.get(pid), manifest.objects if manifest and manifest.pid == pid else [],
+                prepared["request_messages"], prepared.get("represented_through_event_id"),
+            )
             return await self._dispatch_resumed_llm_release_completion(
                 pid,
                 claimed,
@@ -8885,10 +8920,14 @@ class LLMProcessExecutor:
         )
         openai_tools = self._tools.openai_tool_schemas(pid)
         source_view = self.context_memory.view_without_context(pid, process.memory_view)
+        pending_guidance = None
+        if self._project_guidance and workspace_coding_process(process, self.config.runtime.coding_image_id):
+            pending_guidance = self._project_guidance.pending_review(pid)
         source_context = self._memory.materialize_context(
             pid,
             source_view,
             policy=image.context_policy,
+            preferred_oids=pending_guidance,
             budget_tokens=self._materialization_budget_tokens(
                 pid,
                 image=image,

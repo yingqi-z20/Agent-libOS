@@ -4,6 +4,7 @@ import json
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from hashlib import sha256
 
 import pytest
 
@@ -324,6 +325,32 @@ def test_code_panel_preserves_short_lines_next_to_a_long_line() -> None:
     panel = assistant_markdown(f"```\n{code}\n```", code_background="#1e1e1e")
     assert panel.plain == code
     assert any(span.style == "on #1e1e1e" for span in panel.spans)
+
+
+def test_file_picker_releases_paths_and_truncation_together(tmp_path, monkeypatch):
+    from agent_libos.api.tui.controller import Workbench
+    from agent_libos.api.tui.workspace import FileMatches
+    from tests.runtime.test_tui_controller import _runtime
+
+    with _runtime(tmp_path) as (rt, history), closing(Workbench(rt, history)) as bench:
+        bench.set_trust(True)
+        matches = FileMatches(("目录/sample.txt",), True, DataFlowContext(labels=DataLabels(sensitivity="secret")))
+        monkeypatch.setattr(bench, "_find_files", lambda pid, query: matches)
+        human = rt.config.runtime.default_human
+        sink = f"human:{human}:{rt.config.runtime.terminal_channel}"
+        rule = SinkTrustRule(pattern=sink, trust_level=SinkTrustLevel.TRUSTED, max_sensitivity="normal")
+        rt.data_flow.register_sink_trust(rule, actor="test.host", require_capability=False)
+        with pytest.raises(CapabilityDenied):
+            bench.file_choices("sample")
+        rt.data_flow.register_sink_trust(replace(rule, max_sensitivity="secret"), actor="test.host",
+                                         replace=True, require_capability=False)
+        choices = bench.file_choices("sample")
+        assert choices == {"paths": ["目录/sample.txt"], "truncated": True}
+        digest = sha256(json.dumps(choices, ensure_ascii=False).encode()).hexdigest()
+        assert any(row.action == "human.tui.display" and row.decision.get("sha256") == digest
+                   for row in rt.audit.trace())
+        assert any(event.type == EventType.HUMAN_OUTPUT and event.payload.get("sha256") == digest
+                   for event in rt.events.list(target=f"human:{human}"))
 
 
 def test_tool_card_snapshot_requires_publication_and_rechecks_current_sink():

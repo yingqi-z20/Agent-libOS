@@ -5,14 +5,26 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import Any, Protocol
 
 from agent_libos.config.defaults import is_coding_image
 from agent_libos.llm.client import LLMTransientError
-from agent_libos.models import AgentProcess, MessageProcessWait, ProcessStatus
+from agent_libos.models import AgentProcess, MaterializedContext, MessageProcessWait, ProcessStatus
+
+
+class ProjectGuidanceHook(Protocol):
+    """Host observations used when selecting and delivering coding-process input."""
+
+    def root(self, pid: str) -> bool: ...
+    def scoped_revision(self, pid: str) -> object | None: ...
+    def pending_review(self, pid: str) -> set[str]: ...
+    def current_versions(self, pid: str, context: MaterializedContext) -> dict[str, str] | None: ...
+    def record_model_delivery(self, pid: str, refs: Iterable[str], messages: list[dict[str, Any]],
+                              *, guide_digests: dict[str, tuple[str, str]] | None = None) -> None: ...
 
 
 LEGACY_INTERACTIVE_SUFFIX = (
@@ -98,6 +110,11 @@ class InteractiveModelCalls:
             for cancel, loop in self._calls.items():
                 loop.call_soon_threadsafe(cancel)
 
+    @property
+    def detached(self) -> bool:
+        with self._lock:
+            return self._closed
+
     @contextmanager
     def request(self) -> Iterator[None]:
         task = asyncio.current_task()
@@ -131,6 +148,11 @@ _model_calls: ContextVar[InteractiveModelCalls | None] = ContextVar("interactive
 def interactive_model_request() -> AbstractContextManager:
     calls = _model_calls.get()
     return calls.request() if calls is not None else nullcontext()
+
+
+def interactive_attachment() -> InteractiveModelCalls | None:
+    """Return the Host that owns input and detach for the current execution."""
+    return _model_calls.get()
 
 
 def coding_root(process: AgentProcess, coding_image: str) -> bool:

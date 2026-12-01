@@ -297,18 +297,34 @@ def test_replaced_view_reloads_scoped_guidance_once(work, replacement):
     assert not runtime.coding_guidance.target(pid, "pkg/file.py", cwd=".")
 
 
-def test_first_scoped_write_waits_for_guidance_before_writing(work):
+@pytest.mark.parametrize("tool", ["write_text_file", "write_object_to_file"])
+def test_first_scoped_write_waits_for_guidance_before_writing(work, tool):
+    from tests.support.fakes import RecordingActionClient
+
     root, runtime, pid, _ = work
     (root / "pkg").mkdir()
     (root / "pkg/AGENTS.md").write_text("Check the build.")
     args = {"path": "pkg/draft.txt", "content": "draft", "expected_content_sha256": "missing"}
-    first = runtime.tools.call(pid, "write_text_file", args)
+    if tool == "write_object_to_file":
+        (root / "source.txt").write_text("draft")
+        assert runtime.tools.call(pid, "create_object_from_file", {"name": "draft", "path": "source.txt"}).ok
+        args = {"name": "draft", "path": "pkg/draft.txt"}
+    first = runtime.tools.call(pid, tool, args)
     assert not first.ok and "validation_error" in first.error
     roots = runtime.process.get(pid).memory_view.roots
-    assert any(runtime.memory.get_object(pid, h).provenance.created_from_action == "coding.project_guidance"
-               for h in roots)
+    objects = (runtime.memory.get_object(pid, handle) for handle in roots)
+    guide, = (obj for obj in objects if obj.provenance.created_from_action == "coding.project_guidance")
     assert not (root / "pkg/draft.txt").exists()
-    second = runtime.tools.call(pid, "write_text_file", args)
+    # A reference to a version or a summary of its contents cannot acknowledge
+    # a complete excerpt omitted by context selection or compaction.
+    runtime.coding_guidance.record_model_delivery(pid, [guide.oid], [
+        {"role": "user", "content": f'{guide.payload["sha256"]} mentions "Check the build."'},
+    ])
+    assert not runtime.tools.call(pid, tool, args).ok
+    runtime.llm.client = model = RecordingActionClient([{"action": "discover_skills", "query": "coding"}])
+    assert runtime.run_process_once(pid)["ok"]
+    assert "Check the build." in model.user_prompts[0]
+    second = runtime.tools.call(pid, tool, args)
     assert second.ok, second.error
     assert (root / "pkg/draft.txt").read_text() == "draft"
 
@@ -493,6 +509,32 @@ def test_nonfile_guidance_is_probed_once_and_retried_after_new_input(work):
     runtime.human.send_process_message(pid, "Check again", human="named-cli-human", channel="cli")
     assert runtime.coding_guidance.root(pid)
     assert not runtime.coding_guidance.root(pid)
+
+
+def test_optional_guidance_io_failure_preserves_the_targeted_read_and_retries_next_turn(work, monkeypatch):
+    root, runtime, pid, _ = work
+    (root / "pkg").mkdir()
+    guide = root / "pkg/AGENTS.md"
+    guide.write_text("Use the current test target.")
+    (root / "pkg/input.txt").write_text("requested text")
+    provider = runtime.filesystem.provider
+    read = provider.read_bytes
+    attempts = []
+
+    def read_with_unavailable_guide(target, **options):
+        if target.relative == "pkg/AGENTS.md":
+            attempts.append(target.relative)
+            raise OSError("Guide observation failed")
+        return read(target, **options)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(provider, "read_bytes", read_with_unavailable_guide)
+        for _ in range(2):
+            result = runtime.tools.call(pid, "read_text_file", {"path": "pkg/input.txt"})
+            assert result.ok and result.payload["content"] == "requested text"
+        assert attempts == ["pkg/AGENTS.md"]
+    runtime.human.send_process_message(pid, "Continue", channel="tui")
+    assert runtime.coding_guidance.root(pid)
 
 
 def test_conditional_guidance_is_skipped_without_spending_release_or_read_budget(work):

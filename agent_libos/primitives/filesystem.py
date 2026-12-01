@@ -113,6 +113,7 @@ class DirectoryReadResult:
     truncated: bool
     has_more_entries: bool = False
     scan_timed_out: bool = False
+    omitted_non_utf8_entries: bool = False
 
 
 @dataclass(frozen=True)
@@ -1030,6 +1031,7 @@ class FilesystemAdapter:
             result = DirectoryReadResult(
                 path=relative, entries=entries, count=len(entries), truncated=truncated,
                 has_more_entries=len(children) > limit, scan_timed_out=window is None,
+                omitted_non_utf8_entries=len(visible) != len(children),
             )
             result_payload = {"count": len(entries), "truncated": truncated}
             self._data_flow().observe_ingress(directory_context)

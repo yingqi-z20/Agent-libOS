@@ -10,7 +10,8 @@ from agent_libos.api.tui.history import History
 from agent_libos.api.tui.operations import ProjectOperations, parse_command
 from agent_libos.api.tui.presentation import TuiPresentation
 from agent_libos.config import DEFAULT_CONFIG
-from agent_libos.models.exceptions import CapabilityDenied, ValidationError
+from agent_libos.models import EventType, ProcessStatus
+from agent_libos.models.exceptions import CapabilityDenied, ProcessTerminalCleanupRequired, ValidationError
 from agent_libos.substrate import LocalResourceProviderSubstrate
 from tests.support.checkpoints import ClassifiedShellProvider
 
@@ -66,6 +67,53 @@ def test_project_trust_authority_and_revocation(workbench):
     assert any(row.action == "capability.revoke" for row in rt.audit.trace())
 
 
+@pytest.mark.parametrize("path", ["live", "recovered", "failed_cleanup"])
+def test_project_revocation_retires_descendants_of_terminal_turn(workbench, monkeypatch, path):
+    rt, history, ops, _, presentation, _ = workbench
+    ops.set_trusted(True)
+    root = rt.process.spawn(authority_manifest=ops.manifest({}))
+    child = rt.process.spawn_child(root, "delegate")
+    grandchild = rt.process.spawn_child(child, "nested delegate")
+    other_root = rt.process.spawn(goal="independent session")
+    resource = rt.filesystem.resource_for("review.txt")
+    grants = [rt.capability.grant(pid, resource, ["read"]) for pid in (child, grandchild)]
+    rt.process.cancel(root, "Host ended the coding turn")
+
+    if path == "recovered":
+        # Simulate shutdown after committing the user's decision, before cleanup.
+        history.set_trusted(False)
+        with closing(ProjectOperations(rt, history, presentation)):
+            pass
+    elif path == "failed_cleanup":
+        finalize = rt.process._finalize_terminal_process
+
+        def unavailable(process, **kwargs):
+            if process.pid == child:
+                raise RuntimeError("injected cleanup failure")
+            return finalize(process, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(rt.process, "_finalize_terminal_process", unavailable)
+            with pytest.raises(ProcessTerminalCleanupRequired):
+                ops.set_trusted(False)
+    else:
+        ops.set_trusted(False)
+
+    for grant in grants:
+        assert rt.process.get(grant.subject).status == ProcessStatus.KILLED
+        with pytest.raises(CapabilityDenied):
+            rt.capability.require(grant.subject, resource, "read")
+        assert any(event.type == EventType.PROCESS_SIGNAL and event.payload["signal"] == "cancel"
+                   for event in rt.events.list(target=grant.subject))
+        assert any(row.action == "capability.revoke" and grant.cap_id in row.capability_refs
+                   for row in rt.audit.trace(actor="tui.host"))
+    assert rt.process.get(other_root).status == ProcessStatus.RUNNABLE
+    if path == "failed_cleanup":
+        assert rt.process.terminal_cleanup_state(child)["state"] == "failed"
+        ops.set_trusted(False)
+        assert rt.process.terminal_cleanup_state(child)["state"] == "completed"
+
+
 def test_approved_command_publishes_gated_output_once(workbench):
     rt, history, ops, session, presentation, shell = workbench
     ops.set_trusted(True)
@@ -86,6 +134,37 @@ def test_approved_command_publishes_gated_output_once(workbench):
     assert shell.calls == [["pytest", "-q"]]
     assert history.get_command("cmd").output_request_id
     assert any(row.action == "primitive.shell.run" for row in rt.audit.trace())
+
+
+@pytest.mark.parametrize(("limit", "legacy_receipt", "expected_code"), [
+    (44, None, 17),
+    (len("cwd: .  exit: 17"), None, 17),
+    (3, None, None),
+    (128, "$ pytest 'first\nsecond'\ncwd: .  exit: 17\nold output", 17),
+    (128, "$ pytest 'first\ncwd: .  exit: 17\n[… truncated …]", None),
+    (128, "$ pytest\ncwd: .  exit: 1\n[… truncated …]", None),
+], ids=["long-argv", "header-only", "tiny", "multiline", "quoted-header", "partial-number"])
+def test_command_exit_code_requires_a_complete_released_header(
+    workbench, monkeypatch, limit, legacy_receipt, expected_code,
+):
+    rt, history, ops, session, presentation, shell = workbench
+    ops.set_trusted(True)
+    tools = replace(rt.config.tools, human_output_max_chars=limit)
+    monkeypatch.setattr(ops, "_config", replace(rt.config, tools=tools))
+    run = shell.run
+    monkeypatch.setattr(shell, "run", lambda *args, **kwargs: replace(run(*args, **kwargs), returncode=17))
+    if legacy_receipt is not None:
+        monkeypatch.setattr(ops, "_output_text", lambda _argv, _result: legacy_receipt)
+    pending = ops.execute("pytest " + "a" * 128, session, "bounded")
+    presentation.respond(presentation.view(pending.request_id), approved=True)
+    result = ops.resume_command("bounded")
+    assert result.status == "completed" and result.exit_code == expected_code
+    request = presentation.view(history.get_command("bounded").output_request_id)
+    assert result.text == request["payload"]["message"] and len(result.text) <= limit
+    if legacy_receipt is None and expected_code is not None:
+        assert "cwd: .  exit: 17" in result.text
+    if limit == 3:
+        assert "17" not in result.text
 
 
 def test_only_an_explicit_workspace_query_renews_a_stopped_helper(workbench):

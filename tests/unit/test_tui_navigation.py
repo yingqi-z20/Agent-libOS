@@ -81,6 +81,15 @@ def test_edges_and_jump_button_navigate_the_whole_session(tmp_path: Path) -> Non
                 await settle()
                 assert visible_ids() == ids[-size:]
                 assert app.log_view.is_vertical_scroll_end and not app.jump_row.display
+                await pilot.press("ctrl+home")
+                await settle()
+                app.composer.focus()
+                app.composer.load_text("!git status")
+                await pilot.press("enter")
+                await settle()
+                assert app.composer.text == "" and not app.state["has_newer"]
+                assert app.state["items"][-1]["kind"] == "command"
+                assert app.log_view.is_vertical_scroll_end
 
         asyncio.run(scenario())
     finally:

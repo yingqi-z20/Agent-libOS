@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 import hashlib
 from io import StringIO
+from itertools import chain
 import json
 import os
 from pathlib import PurePosixPath
@@ -199,6 +200,7 @@ class WorkspaceSearch:
         self.cwd = cwd
         self.args = args
         self.limits = runtime.config.tools
+        self.result_limit = min(args.limit, self.limits.coding_search_page_size)
         self.deadline = time.monotonic() + self.limits.coding_search_timeout_s
         self.remaining_bytes = self.limits.coding_search_scan_bytes
         self.entries_left = self.limits.directory_entry_hard_limit
@@ -235,9 +237,19 @@ class WorkspaceSearch:
         return ignored
 
     def _ignore_rules(self, directory: str, known: bool | None) -> GitIgnoreSpec | None:
+        path = str(PurePosixPath(directory) / ".gitignore")
+        if (known is None and self.fs.supports_directory_paging
+                and self.capabilities.permission_policy(self.pid, self.fs.resource_for(path), "read")
+                != self.capabilities.ALWAYS_ALLOW):
+            # A resumed page can start after .gitignore. An inclusive ordered
+            # lookup checks for the name using directory-listing authority.
+            page, _ = self._listing(directory, ".gitignore", True, 1)
+            if page.entries and page.entries[0].name == ".gitignore":
+                known = page.entries[0].kind == "file"
+            elif not page.truncated or page.has_more_entries or page.omitted_non_utf8_entries:
+                known = False
         if known is False:
             return None
-        path = str(PurePosixPath(directory) / ".gitignore")
         scan_limit = min(self.remaining_bytes, self.limits.filesystem_read_hard_limit_bytes)
         budget = _read_limit(self.resources, self.pid, scan_limit)
         if budget <= 0:
@@ -274,36 +286,81 @@ class WorkspaceSearch:
     def _checkpoint(self, path: str, line: int | None = None) -> None:
         self.last = {"query": self.query, "path": path, "line": line}
 
-    def _listing(self, directory: str, start: str, inclusive: bool) -> Any:
+    def _listing(self, directory: str, start: str, inclusive: bool, window_size: int) -> tuple[Any, bool]:
         if time.monotonic() >= self.deadline:
             raise TimeoutError
         if self.entries_left <= 0:
             raise ScanPageExhausted("directory scan limit")
-        limit = self.entries_left
+        requested = min(window_size, self.entries_left)
         remaining = _remaining_read_bytes(self.resources, self.pid)
-        if remaining is not None:
-            limit = min(limit, self.fs.affordable_directory_entries(remaining))
+        limit = requested if remaining is None else min(requested, self.fs.affordable_directory_entries(remaining))
         if limit <= 0:
             raise ResourceLimitExceeded("directory metadata exceeds remaining read budget")
-        options = {"start_name": start, "include_start": inclusive, "deadline": self.deadline}
-        listing = self.fs.read_directory(self.pid, directory, cwd=".", limit=limit, **options)
+        listing = self.fs.read_directory(
+            self.pid, directory, cwd=".", limit=limit, start_name=start, include_start=inclusive,
+            deadline=self.deadline,
+        )
         if listing.scan_timed_out:
             raise TimeoutError
-        if listing.truncated:
-            self.reasons.add("external read budget" if limit < self.entries_left else "directory scan limit")
-        observed = limit if listing.truncated else len(listing.entries)
-        self.entries_left -= max(1, observed)
-        return listing
+        self.entries_left -= max(1, limit if listing.truncated else listing.count)
+        if listing.omitted_non_utf8_entries:
+            self.reasons.add("non-UTF-8 file names skipped")
+        budget_limited = limit < requested and listing.truncated
+        if budget_limited:
+            self.reasons.add("external read budget")
+        elif listing.truncated and (not self.fs.supports_directory_paging or not listing.has_more_entries):
+            self.reasons.add("directory scan limit")
+        return listing, budget_limited
+
+    def _directory_windows(self, directory: str, start: str, inclusive: bool) -> Iterator[Any]:
+        paged = self.fs.supports_directory_paging
+        window_size = self.result_limit if paged else self.entries_left
+        while True:
+            listing, budget_limited = self._listing(directory, start, inclusive, window_size)
+            yield listing
+            if not paged or not listing.has_more_entries:
+                return
+            if budget_limited:
+                raise ScanPageExhausted("external read budget")
+            if not listing.entries:
+                # The provider's entire window (including lookahead) can fall
+                # outside the UTF-8 path namespace. Widen from the same anchor.
+                wider = min(window_size * 2, self.limits.directory_entry_hard_limit, self.entries_left)
+                if not listing.omitted_non_utf8_entries or wider <= window_size:
+                    raise ScanPageExhausted("directory scan limit")
+                window_size = wider
+                continue
+            last_name = max(entry.name for entry in listing.entries)
+            if last_name < start or (last_name == start and not inclusive):
+                self.reasons.add("directory scan limit")
+                return
+            start, inclusive = last_name, False
+            # Sparse matches benefit from wider windows after the first one.
+            window_size = min(window_size * 2, self.limits.directory_entry_limit)
 
     def _entries(
         self, directory: str, parents: list, start: str = "", inclusive: bool = False
     ) -> Iterator[tuple[Any, list]]:
         try:
-            listing = self._listing(directory, start, inclusive)
-            # An omitted ignore file is known absent only in a complete directory listing.
-            absent = None if start or listing.truncated else False
-            known = next((e.kind == "file" for e in listing.entries if e.name == ".gitignore"), absent)
+            windows = self._directory_windows(directory, start, inclusive)
+            first = next(windows)
+            covers_ignore = ((not start and not first.truncated) or
+                             (self.fs.supports_directory_paging and first.has_more_entries
+                              and start < ".gitignore" and any(e.name > ".gitignore" for e in first.entries)))
+            absent = False if covers_ignore else None
+            known = next((e.kind == "file" for e in first.entries if e.name == ".gitignore"), absent)
             rules = self._ignore_rules(directory, known)
+            stack = [*parents, (directory, rules)] if rules else parents
+            for listing in chain((first,), windows):
+                for entry in sorted(listing.entries, key=lambda item: item.name):
+                    if entry.name < start or (entry.name == start and not inclusive):
+                        continue  # Providers with only an initial listing may return earlier entries.
+                    if time.monotonic() >= self.deadline:
+                        raise TimeoutError
+                    if self._selected(entry, stack):
+                        yield entry, stack
+                    else:
+                        self._checkpoint(entry.path)
         except ScanPageExhausted as exc:
             if self.last is None and self.args.cursor:
                 # Re-establishing the current ancestry can itself consume the
@@ -314,21 +371,9 @@ class WorkspaceSearch:
         except ResourceLimitExceeded:
             self.reasons.add("external read budget")
             return
-        except (CapabilityDenied, NotFound, SourceError):
+        except (CapabilityDenied, NotFound, PermissionError, SourceError):
             self.reasons.add("unavailable directory or ignore rules")
             return
-        stack = [*parents, (directory, rules)] if rules else parents
-        for entry in sorted(listing.entries, key=lambda item: item.name):
-            if entry.name < start or (entry.name == start and not inclusive):
-                continue  # Compatibility with providers offering only a bounded initial listing.
-            if time.monotonic() >= self.deadline:
-                raise TimeoutError
-            if self._selected(entry, stack):
-                yield entry, stack
-            else:
-                self._checkpoint(entry.path)
-        if listing.has_more_entries and listing.entries and self.fs.supports_directory_paging:
-            raise ScanPageExhausted("directory scan limit")
 
     def _selected(self, entry: Any, rules: list) -> bool:
         if entry.name.casefold() == ".git" or entry.kind not in {"directory", "file"}:
@@ -388,7 +433,12 @@ class WorkspaceSearch:
             base = str(parent)
             child = parent / name
             pending.append((base, self._entries(base, list(rules), name)))
-            if not self._resume_child(base, name) or not self._ancestor_rules(parent, child, rules, outside=False):
+            try:
+                available = self._resume_child(base, name) and self._ancestor_rules(parent, child, rules, outside=False)
+            except (CapabilityDenied, NotFound, PermissionError):
+                self.reasons.add("cursor directory changed or is unavailable")
+                return pending
+            if not available:
                 return pending
             parent = child
         start = "" if cursor.path.endswith("/") else path.name
@@ -421,7 +471,7 @@ class WorkspaceSearch:
         except ResourceLimitExceeded:
             self.reasons.add("external read budget")
             return
-        except (CapabilityDenied, NotFound):
+        except (CapabilityDenied, NotFound, PermissionError):
             self.reasons.add("unavailable ancestor ignore rules")
             return
         while pending:
@@ -462,7 +512,7 @@ class WorkspaceSearch:
         except ResourceLimitExceeded:
             self.reasons.add("external read budget")
             return None
-        except (CapabilityDenied, NotFound):
+        except (CapabilityDenied, NotFound, PermissionError):
             self.reasons.add("access restricted or file disappeared")
             return None
         self.remaining_bytes -= raw.bytes_read
@@ -512,14 +562,13 @@ class WorkspaceSearch:
     def _run_page(self) -> dict:
         hits = []
         previous = self.args.cursor
-        limit = min(self.args.limit, self.limits.coding_search_page_size)
         try:
             for path, size in self._files():
                 skip = (previous.line or 0) if previous and previous.path == path else 0
                 for hit in self._hits(path, size, skip):
                     hits.append(hit)
                     self._checkpoint(path, hit.get("line"))
-                    if len(hits) == limit:
+                    if len(hits) == self.result_limit:
                         raise ScanPageExhausted("result page limit reached")
                 self._checkpoint(path)
         except (TimeoutError, ScanPageExhausted) as exc:

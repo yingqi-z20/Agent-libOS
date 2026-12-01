@@ -72,32 +72,40 @@ def coding_process_tree(list_children: Callable[[str], Iterable[AgentProcess]], 
 
 def cancel_coding_tree(processes: ProcessManager, root: str, reason: str) -> None:
     for pid in reversed(coding_process_tree(processes.list_children, root)):
-        _cancel_if_live(processes, pid, reason)
+        cancel_coding_process(processes, pid, reason)
     # A descendant may have published a child during the first traversal.
     # Each parent is terminal before this pass enumerates its children. Both
     # spawn and fork fence final publication on their parent's live state.
     pending = [root]
     for pid in pending:
-        _cancel_if_live(processes, pid, reason)
+        cancel_coding_process(processes, pid, reason)
         pending.extend(child.pid for child in processes.list_children(pid))
 
 
-def _cancel_if_live(processes: ProcessManager, pid: str, reason: str) -> None:
-    if processes.get(pid).status in _TERMINAL and processes.terminal_cleanup_state(pid)["state"] == "completed":
+def _needs_stop(processes: ProcessManager, pid: str) -> bool:
+    return processes.get(pid).status not in _TERMINAL or processes.terminal_cleanup_state(pid)["state"] != "completed"
+
+
+def cancel_coding_process(processes: ProcessManager, pid: str, reason: str) -> None:
+    """Cancel a live process or complete an earlier terminal cleanup."""
+    if not _needs_stop(processes, pid):
         return
     try:
         processes.cancel(pid, reason)
     except ProcessError:
         # Another controller can finish a descendant between inspection and
         # cancellation. Propagate errors while work or terminal cleanup remains.
-        if processes.get(pid).status not in _TERMINAL or processes.terminal_cleanup_state(pid)["state"] != "completed":
+        if _needs_stop(processes, pid):
             raise
 
 
 def stop_coding(runtime: Runtime, process: AgentProcess, human: str, channel: str) -> bool:
     if not coding_root(process, runtime.config.runtime.coding_image_id):
         return False
-    if waiting_for_input(process, human, channel):
+    if waiting_for_input(process, human, channel) and not any(
+        _needs_stop(runtime.process, pid)
+        for pid in coding_process_tree(runtime.process.list_children, process.pid)[1:]
+    ):
         return False
     # Retire each parent before enumerating its children. A failed child
     # finalizer must not leave the selected root or its siblings runnable.
@@ -105,11 +113,10 @@ def stop_coding(runtime: Runtime, process: AgentProcess, human: str, channel: st
     failures = []
     stopped = False
     for pid in pending:
-        current = runtime.process.get(pid)
-        if current.status not in _TERMINAL or runtime.process.terminal_cleanup_state(pid)["state"] != "completed":
+        if _needs_stop(runtime.process, pid):
             stopped = True
             try:
-                _cancel_if_live(runtime.process, pid, "Stopped from interactive CLI")
+                cancel_coding_process(runtime.process, pid, "Stopped from interactive CLI")
             except ProcessError as exc:
                 failures.append(exc)
         pending.extend(child.pid for child in runtime.process.list_children(pid))

@@ -8,6 +8,7 @@ from textual.pilot import Pilot
 from textual.widgets import Button
 from textual.worker import Worker
 
+from agent_libos.api.tui.workspace import FileChoices
 from agent_libos.config import DEFAULT_CONFIG
 
 
@@ -58,8 +59,9 @@ class WorkbenchFixture:
     def set_trust(self, enabled: bool) -> None:
         self.state["trusted"] = enabled
 
-    def files(self, query: str) -> list[str]:
-        return [p for p in ["src/parser.py", "src/中文 file.py"] if query in p]
+    def file_choices(self, query: str) -> FileChoices:
+        paths = [p for p in ["src/parser.py", "src/中文 file.py"] if query in p]
+        return {"paths": paths, "truncated": False}
 
     def diff(self, scope: str, turn_id: str | None = None) -> str:
         return f"{scope} {turn_id}\n+new\n-old"

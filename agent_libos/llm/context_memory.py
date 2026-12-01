@@ -1198,14 +1198,18 @@ class LLMContextMemory:
     ) -> bool:
         changed = False
         captured_objects = _captured_object_signatures(captured)
-        changed_oids: list[str] = []
+        changed_objects = []
+        excerpts = {item["oid"]: item["excerpt_chars"] for item in source_context.object_manifest
+                    if item.get("transform") == "project_guidance_excerpt" and item.get("disposition") == "included"}
         next_captured_objects = dict(captured_objects)
         for oid in source_context.object_refs:
             signature = self._object_signature(oid)
+            if oid in excerpts:
+                signature["excerpt_chars"] = excerpts[oid]
             if captured_objects.get(oid) != signature:
-                changed_oids.append(oid)
+                changed_objects.append(self._object_entry(oid, excerpt_chars=excerpts.get(oid)))
             next_captured_objects[oid] = signature
-        if changed_oids:
+        if changed_objects:
             entries.append(
                 {
                     "kind": "memory_delta",
@@ -1213,7 +1217,7 @@ class LLMContextMemory:
                     "policy": source_context.policy_used,
                     "token_estimate": source_context.token_count,
                     "omitted_objects": list(source_context.omitted_objects),
-                    "objects": [self._object_entry(oid) for oid in changed_oids],
+                    "objects": changed_objects,
                 }
             )
             captured["objects"] = dict(sorted(next_captured_objects.items()))
@@ -1358,7 +1362,7 @@ class LLMContextMemory:
                 )
         return sources
 
-    def _object_entry(self, oid: str) -> dict[str, Any]:
+    def _object_entry(self, oid: str, *, excerpt_chars: int | None = None) -> dict[str, Any]:
         obj = self._objects.get_object(oid)
         if obj is None:
             return {"oid": oid, "missing": True}
@@ -1369,8 +1373,8 @@ class LLMContextMemory:
             "version": obj.version,
             "title": obj.metadata.title,
             "summary": obj.metadata.summary,
-            "payload": self._memory.prompt_payload(obj),
-            "transform": self._memory.prompt_transform(obj),
+            "payload": self._memory.prompt_payload(obj, excerpt_chars=excerpt_chars),
+            "transform": "project_guidance_excerpt" if excerpt_chars is not None else self._memory.prompt_transform(obj),
         }
 
     def _object_signature(self, oid: str) -> dict[str, Any]:

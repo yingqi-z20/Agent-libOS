@@ -267,8 +267,8 @@ expose such loops without copying any prompt text.
 
 The deterministic test and opt-in paid trial share a dirty Git fixture with
 the buggy parser past 64 KiB. The Host runs independent checks on behavior,
-the new regression against the original implementation, pre-existing bytes,
-changed paths, and the last verification receipt.
+the new regression against the original implementation, preservation of the
+existing tests and source bytes, changed paths, and the last verification receipt.
 
 ```sh
 uv run pytest tests/providers/test_coding_workspace_flow.py

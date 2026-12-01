@@ -7,15 +7,15 @@ import json
 import re
 from bisect import bisect_left
 from collections import defaultdict, deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 from markdown_it import MarkdownIt
 
 from agent_libos.human.terminal import terminal_safe_text
-from agent_libos.models import DataFlowContext, GitErrorCode, GitStatusKind
+from agent_libos.models import DataFlowContext, DataLabels, Event, GitErrorCode, GitStatusKind
 from agent_libos.models.exceptions import CapabilityDenied, GitError, NotFound
 
 from agent_libos.tools.coding_workspace import SourceError, read_coding_source, source_lines
@@ -39,6 +39,7 @@ _BLANK_LINE = re.compile(r"^[ \t\r]*$", re.MULTILINE)
 _TICKS = re.compile(r"`+")
 _INLINE_TOKEN = re.compile(r"\\[\\`@]|`+|@")
 _TRAILING_PUNCTUATION = ".?!:"
+_EXPANDED_IDENT = re.compile(rb"\$Id:[^$\n]*\$")
 _NO_REPO = {
     GitErrorCode.NOT_REPOSITORY.value,
     GitErrorCode.GIT_UNAVAILABLE.value,
@@ -60,6 +61,11 @@ class FileMatches:
     paths: tuple[str, ...]
     truncated: bool
     flow: DataFlowContext
+
+
+class FileChoices(TypedDict):
+    paths: list[str]
+    truncated: bool
 
 
 @dataclass(frozen=True)
@@ -261,6 +267,7 @@ class Snapshot:
     clean_before: dict[str, _File | None] = field(default_factory=dict)
     clean_after: set[str] = field(default_factory=set)
     worktree_encodings: dict[str, str] = field(default_factory=dict)
+    ident_paths: set[str] = field(default_factory=set)
     normalized_crlf: set[str] = field(default_factory=set)
     git: bool = False
     head: str | None = None
@@ -319,6 +326,15 @@ def _capture_paths(runtime: Runtime, pid: str, snap: Snapshot, baseline: Snapsho
     if baseline is None or baseline.git:
         try:
             paths = _git_files(runtime, pid, snap)
+            if baseline and snap.head and not snap.partial:
+                # A previously expanded ident token can change spelling between
+                # a blob and its checkout. Compare the actual worktree at both
+                # boundaries if the file became clean by staging or committing.
+                clean_ident = sorted(baseline.ident_paths - paths.keys())
+                if clean_ident:
+                    entries = runtime.git.read_commit_files(pid, snap.head, clean_ident, max_bytes=1, total_bytes=0)
+                    paths.update({path: entry.mode for path, entry in entries.items()
+                                  if entry.mode in {"100644", "100755"}})
             if snap.head or baseline is not None:
                 return paths
             # An unborn repository has no immutable tree. Take bounded file
@@ -389,11 +405,18 @@ def _normalize_worktree_files(runtime: Runtime, pid: str, snap: Snapshot, modes:
         for path, item in new_files.items():
             snap.files[path] = replace(item, mode="100644")
     if observed:
-        snap.worktree_encodings = runtime.git.worktree_encodings(pid, observed)
+        _worktree_conversions(runtime, pid, snap, observed)
+
+
+def _worktree_conversions(runtime: Runtime, pid: str, snap: Snapshot, observed: list[str]) -> None:
+    snap.worktree_encodings = runtime.git.worktree_encodings(pid, observed)
     observed_crlf = {path for path in observed if b"\r\n" in snap.files[path].data}
+    observed_ident = {path for path in observed if b"$Id:" in snap.files[path].data}
     decoded_text = set()
     for path, encoding in snap.worktree_encodings.items():
         data = _decode_worktree(snap.files[path].data, encoding)
+        if data and b"$Id:" in data:
+            observed_ident.add(path)
         if data and b"\r\n" in data:
             observed_crlf.add(path)
             # Git applies automatic EOL conversion after transcoding. Only
@@ -402,6 +425,8 @@ def _normalize_worktree_files(runtime: Runtime, pid: str, snap: Snapshot, modes:
                 decoded_text.add(path)
     if observed_crlf:
         snap.normalized_crlf = runtime.git.worktree_crlf_paths(pid, sorted(observed_crlf), decoded_text_paths=decoded_text)
+    if observed_ident:
+        snap.ident_paths = runtime.git.worktree_ident_paths(pid, sorted(observed_ident))
 
 
 def capture_snapshot(runtime: Runtime, pid: str, *, baseline: Snapshot | None = None) -> Snapshot:
@@ -531,10 +556,22 @@ def _turn_file_diff(path: str, before: Snapshot, after: Snapshot) -> str | None:
     new = after.files.get(path)
     # Git stores the clean side as a blob. Match its representation only
     # when the observed worktree policy normalized this file.
+    mixed = None
     if path in after.clean_before:
+        mixed = after
         new = _compare_with_blob(path, new, after)
-    if path in after.clean_after:
+    elif path in after.clean_after:
+        mixed = before
         old = _compare_with_blob(path, old, before)
+    if (mixed and path in mixed.ident_paths and old and new and not (old.incomplete or new.incomplete)
+            and old.data is not None and new.data is not None
+            and _EXPANDED_IDENT.findall(old.data) != _EXPANDED_IDENT.findall(new.data)):
+        # check-attr reports both ident and ident=set as "set". Keep edits
+        # provable with either spelling, including edits on a keyword's line.
+        old = replace(old, data=_EXPANDED_IDENT.sub(b"$Id$", old.data))
+        new = replace(new, data=_EXPANDED_IDENT.sub(b"$Id$", new.data))
+        if old == new:
+            return None
     return _unified(path, old, new)
 
 
@@ -549,7 +586,38 @@ def _turn_diff_paths(before: Snapshot, after: Snapshot) -> set[str]:
     return set(before.files) | set(after.files) | set(after.clean_before)
 
 
-def turn_diff(before: Snapshot | None, after: Snapshot | None) -> LabeledText:
+def _omitted_writes(before: Snapshot, after: Snapshot, events: Sequence[Event], truncated: bool) -> LabeledText:
+    known = before.files.keys() | after.files.keys() | after.clean_before.keys()
+    paths = set()
+    contexts = []
+    incomplete = truncated
+    for event in events:
+        path = event.payload.get("path")
+        if isinstance(path, str) and path in known:
+            continue
+        labels = event.payload.get("data_labels")
+        if not isinstance(labels, dict) or labels.keys() != DataLabels().to_dict().keys():
+            incomplete = True
+            continue
+        try:
+            context = DataFlowContext(labels=DataLabels.from_dict(labels))
+        except (TypeError, ValueError):
+            incomplete = True
+            continue
+        contexts.append(context)
+        if isinstance(path, str) and _selectable(path):
+            paths.add(path)
+        else:
+            incomplete = True
+    lines = ["[partial file operation receipts]\n"] if incomplete else []
+    lines.extend(f"[recorded file operation, baseline unavailable] {path}\n" for path in sorted(paths))
+    return LabeledText("".join(lines), DataFlowContext.aggregate(contexts))
+
+
+def turn_diff(
+    before: Snapshot | None, after: Snapshot | None, *, write_events: Sequence[Event] = (),
+    receipts_truncated: bool = False,
+) -> LabeledText:
     flow = DataFlowContext.aggregate(snap.flow for snap in (before, after) if snap is not None)
     for snap in (before, after):
         if snap and snap.unavailable_reason:
@@ -558,7 +626,10 @@ def turn_diff(before: Snapshot | None, after: Snapshot | None) -> LabeledText:
         return LabeledText("[turn baseline unavailable]", flow)
     if not after.comparable_to(before):
         return LabeledText("[workspace changed during snapshot; turn diff unavailable]", flow)
-    rows: list[str] = []
+    receipts = _omitted_writes(before, after, write_events, receipts_truncated)
+    if receipts.text:
+        flow = DataFlowContext.aggregate((flow, receipts.flow))
+    rows = [receipts.text]
     if before.partial or after.partial:
         rows.append("[partial workspace snapshot]\n")
     uncertain = []

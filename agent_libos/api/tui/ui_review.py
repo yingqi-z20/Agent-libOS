@@ -16,7 +16,7 @@ from .presentation import terminal_text
 
 _TURN_HEADER = re.compile(
     r"^\[(?:added|deleted|modified)(?:, contents (?:unavailable|truncated))?\] (.+)$"
-    r"|^\[(?:binary changed|baseline unavailable|final state unavailable)\] (.+)$"
+    r"|^\[(?:binary changed|baseline unavailable|final state unavailable|recorded file operation, baseline unavailable)\] (.+)$"
 )
 _GIT_PAIR = re.compile(r'("(?:[^"\\]|\\.)*"|\S+) ("(?:[^"\\]|\\.)*"|\S+)$')
 _GIT_ESCAPES = {ord(k): v for k, v in zip('"\\abtnvfr', b'"\\\a\b\t\n\v\f\r')}

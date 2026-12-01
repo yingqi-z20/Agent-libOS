@@ -210,13 +210,13 @@ def test_old_terminal_session_gets_workspace_skill_on_its_next_turn(tmp_path, mo
         assert bench.history.get_turn(original).pid == pid
         assert not runtime.store.list_audit(actor="module:agent-libos-core:v0", action="image.replace")
         probed = []
-        load_guidance = runtime.llm._load_project_guidance
+        load_guidance = runtime.coding_guidance.root
 
         def observe_guidance(actor):
             probed.append(actor)
             return load_guidance(actor)
 
-        monkeypatch.setattr(runtime.llm, "_load_project_guidance", observe_guidance)
+        monkeypatch.setattr(runtime.coding_guidance, "root", observe_guidance)
         with interactive_coding(runtime.process.get(live), config.runtime.coding_image_id, "owner", "cli"):
             assert "coding workspace tools" not in conversation_for(live).instruction()
         runtime.llm.client = resumed = ReplayClient([

@@ -4098,8 +4098,10 @@ class EvidenceRepository(_RepositoryFacade):
         {
             "insert_event",
             "get_event",
+            "list_file_mutation_events",
             "insert_audit",
             "list_audit",
+            "list_message_wait_transitions",
             "get_audit",
             "insert_context_materialization_manifest",
             "get_context_materialization_manifest",

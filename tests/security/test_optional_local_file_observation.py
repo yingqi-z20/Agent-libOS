@@ -71,6 +71,8 @@ def test_read_keeps_uncertified_provider_failure_unknown(workspace, monkeypatch)
 
 
 def test_guidance_reviews_only_authorized_writes_and_preserves_the_grant(workspace):
+    from tests.support.fakes import RecordingActionClient
+
     runtime, _, _, _ = workspace
     root = runtime.workspace_root
     (root / "pkg").mkdir()
@@ -88,6 +90,9 @@ def test_guidance_reviews_only_authorized_writes_and_preserves_the_grant(workspa
     assert not deferred.ok and "ReviewNewProjectGuidanceBeforeWriting" in deferred.error
     assert runtime.capability.inspect(grant.cap_id)["uses_remaining"] == 1
     assert not (root / "pkg/out.txt").exists()
+    runtime.llm.client = model = RecordingActionClient([{"action": "discover_skills", "query": "coding"}])
+    assert runtime.run_process_once(pid)["ok"]
+    assert "Use project tests." in model.user_prompts[0]
     assert runtime.tools.call(pid, "write_text_file", args).ok
     assert runtime.capability.inspect(grant.cap_id)["uses_remaining"] == 0
 

@@ -18,7 +18,7 @@ from typing import Any
 from pydantic import ValidationError as PydanticValidationError
 
 from agent_libos.capability.manager import CapabilityManager
-from agent_libos.llm.interactive import coding_root, interactive_coding
+from agent_libos.llm.interactive import InteractiveModelCalls, coding_root, interactive_coding
 from agent_libos.api.tui.errors import WorkbenchInputError
 from agent_libos.api.interactive_coding import (
     MODEL_RETRY_NOTICE, budget_notice, can_retry_model, coding_process_tree, restart_coding, retry_model, stop_coding,
@@ -2360,7 +2360,10 @@ async def _advance_interactive_cli(runtime, args, state, human, queue, posted, r
     journal = state.get("journal")
     if journal is None or journal.selected != process.pid:
         journal = _observe_cli_coding_turn(runtime, args, state, human)
-    with interactive_coding(process, runtime.config.runtime.coding_image_id, human, args.message_channel, journal.guard):
+    attachment = InteractiveModelCalls()
+    with attachment.attached(), interactive_coding(
+        process, runtime.config.runtime.coding_image_id, human, args.message_channel, journal.guard,
+    ):
         task = asyncio.create_task(runtime.scheduler.arun_until_idle(
             runtime.arun_process_once, max_quanta=1,
             pids=lambda: coding_process_tree(runtime.uow.processes.list_child_processes, process.pid),
@@ -2372,7 +2375,9 @@ async def _advance_interactive_cli(runtime, args, state, human, queue, posted, r
         command = _drain_interactive_queue(runtime, queue, state, human, args.message_channel, posted)
         if command in {"exit", "eof"}:
             state["detaching"] = True
+            attachment.interrupt()
             break
+        _show_pending_interactive_human_request(runtime, human, state)
     return await task
 
 

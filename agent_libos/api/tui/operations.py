@@ -9,10 +9,11 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import TYPE_CHECKING, Any
 
+from agent_libos.api.interactive_coding import cancel_coding_process
 from agent_libos.api.tui.errors import WorkbenchInputError
 from agent_libos.models.authority_manifest import TaskAuthorityManifest
 from agent_libos.models.data_flow import DataFlowContext
-from agent_libos.models.exceptions import CapabilityDenied, HumanApprovalRequired, NotFound, ValidationError
+from agent_libos.models.exceptions import CapabilityDenied, HumanApprovalRequired, NotFound, ProcessError, ValidationError
 from agent_libos.models.human import HumanRequestStatus
 
 if TYPE_CHECKING:
@@ -30,6 +31,11 @@ class CommandResult:
     request_id: str | None = None
     exit_code: int | None = None
     cwd: str = "."
+
+
+# shlex.join keeps literal newlines inside quoted arguments. Only a newline
+# outside those quotes separates the command from the Host-authored exit field.
+_RECEIPT_EXIT = re.compile(r"""^(?:\$ (?:[^'"\n]|'[^']*'|"[^"]*")*\n)?cwd: \.  exit: (-?[0-9]+)(?:\n|$)""")
 
 
 def parse_command(command: str) -> list[str]:
@@ -60,6 +66,7 @@ class ProjectOperations:
 
     def __init__(self, runtime: Runtime, history: History, presentation: TuiPresentation) -> None:
         self._processes = runtime.process
+        self._list_children = runtime.uow.processes.list_child_processes
         self._capability = runtime.capability
         self._manifests = runtime.authority_manifests
         self._flow = runtime.data_flow
@@ -190,14 +197,14 @@ class ProjectOperations:
             return self._actor
 
     def _retire(self, pid: str) -> None:
-        process = self._processes.get(pid)
-        if process.status not in self._processes.TERMINAL_STATUSES:
-            self._processes.cancel(pid, "Host terminal operation closed")
-        for cap in self._capability.capabilities_for(pid):
-            if cap.active and cap.revocable and cap.effect.value == "allow":
-                self._capability.revoke(
-                    cap.cap_id, revoked_by="tui.host", reason="Host terminal access closed", require_authority=False,
-                )
+        try:
+            cancel_coding_process(self._processes, pid, "Host terminal operation closed")
+        finally:
+            for cap in self._capability.capabilities_for(pid):
+                if cap.active and cap.revocable and cap.effect.value == "allow":
+                    self._capability.revoke(
+                        cap.cap_id, revoked_by="tui.host", reason="Host terminal access closed", require_authority=False,
+                    )
 
     def set_trusted(self, enabled: bool) -> None:
         with self._lock:
@@ -207,13 +214,34 @@ class ProjectOperations:
             self._actor = None
             self._argv.clear()
             self._publications.clear()
-            for pid in self.history.project_pids():
-                manifest = self._manifests.get_for_process(pid)
-                if self._owns_manifest(manifest):
-                    self._retire(pid)
-            for item in self.history.commands():
-                if item.status in {"waiting_approval", "waiting_output", "waiting_presentation"}:
-                    self.history.update_command(item.id, expected_status=item.status, status="denied")
+            try:
+                self._withdraw_project_access()
+            finally:
+                for item in self.history.commands():
+                    if item.status in {"waiting_approval", "waiting_output", "waiting_presentation"}:
+                        self.history.update_command(item.id, expected_status=item.status, status="denied")
+
+    def _withdraw_project_access(self) -> None:
+        # A root can have live descendants even after the root itself exited.
+        # Use Runtime manifests also for launches that never reached the index.
+        pending: list[str] = []
+        for process in self._processes.list():
+            if process.parent_pid is not None:
+                continue
+            manifest = self._manifests.get_for_process(process.pid)
+            if self._owns_manifest(manifest):
+                pending.append(process.pid)
+        failures: list[ProcessError] = []
+        for pid in pending:
+            try:
+                self._retire(pid)
+            except ProcessError as exc:
+                failures.append(exc)
+            # A terminal parent can no longer publish a new child. Continue
+            # withdrawing existing grants even if one terminal finalizer failed.
+            pending.extend(child.pid for child in self._list_children(pid))
+        if failures:
+            raise failures[0]
 
     def close(self) -> None:
         with self._lock:
@@ -228,6 +256,11 @@ class ProjectOperations:
                 self._reconcile(item)
             elif item.status.startswith("waiting_"):
                 self._recover_waiting(item)
+        if not self.trusted:
+            # An unconfirmed legacy index cannot withdraw another session's authority.
+            if not self.history.postgres_index or self.history.trust_was_revoked:
+                self._withdraw_project_access()
+            return
         waiting = {item.pid for item in self.history.commands()
                    if item.status in {"waiting_approval", "waiting_presentation"}}
         # The launch manifest is durable even if a crash preceded the index update.
@@ -238,9 +271,7 @@ class ProjectOperations:
             if not self._owns_manifest(manifest):
                 continue
             role = manifest.metadata.get("tui_role")
-            if not self.trusted and self.history.postgres_index and not self.history.trust_was_revoked:
-                continue  # An unconfirmed legacy index cannot withdraw another session's authority.
-            if not self.trusted or (role in {"workspace", "command"} and process.pid not in waiting):
+            if role in {"workspace", "command"} and process.pid not in waiting:
                 self._retire(process.pid)
 
     def _recover_waiting(self, item: Command) -> None:
@@ -388,15 +419,27 @@ class ProjectOperations:
 
     def _output_text(self, argv: list[str], result: ShellResult) -> str:
         limit = self._config.tools.human_output_max_chars
-        chunks = [f"$ {shlex.join(argv)}\ncwd: .  exit: {result.returncode}"]
+        status = f"cwd: .  exit: {result.returncode}"
+        if len(status) > limit:
+            return "…"
+        header = f"$ {shlex.join(argv)}\n{status}"
+        command_truncated = len(header) > limit
+        if command_truncated:
+            header = f"$ {shlex.quote(argv[0])} …\n{status}"
+            if len(header) > limit:
+                header = f"$ …\n{status}"
+            if len(header) > limit:
+                return status
+        chunks = [header]
         if result.stdout:
             chunks.append(result.stdout)
         if result.stderr:
             chunks.append(f"stderr:\n{result.stderr}")
         text = "\n".join(chunks)
-        if result.stdout_truncated or result.stderr_truncated or len(text) > limit:
+        if command_truncated or result.stdout_truncated or result.stderr_truncated or len(text) > limit:
             suffix = "\n[… truncated …]"
-            text = text[:max(0, limit - len(suffix))] + suffix[:limit]
+            keep = max(len(header), limit - len(suffix))
+            text = (text[:keep] + suffix)[:limit]
         return text
 
     def _publish(self, record: Command, text: str, context: DataFlowContext) -> CommandResult:
@@ -453,7 +496,11 @@ class ProjectOperations:
                     and payload.get("type") == "output" and isinstance(payload.get("message"), str)
                     and not payload.get("release_required")):
                 visible = payload["message"]
-                code = record.exit_code
+                # An older or very short receipt may omit the exit field.
+                # Release the stored number only when the complete field was shown.
+                field = _RECEIPT_EXIT.match(visible)
+                if field is not None and field[1] == str(record.exit_code):
+                    code = record.exit_code
             else:
                 return CommandResult(record.id, "output_withheld", cwd=".")
         return CommandResult(record.id, record.status, visible, request_id, code)

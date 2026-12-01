@@ -1496,23 +1496,34 @@ class GitPrimitive:
 
     def worktree_encodings(self, pid: str, paths: Iterable[str]) -> dict[str, str]:
         """Read Git's declared working-tree encodings without invoking conversion filters."""
+        return self._worktree_attribute(pid, paths, "working-tree-encoding", "worktree_encodings")
+
+    def worktree_ident_paths(self, pid: str, paths: Iterable[str]) -> set[str]:
+        """Find paths where Git reports a set ident attribute."""
+        values = self._worktree_attribute(pid, paths, "ident", "worktree_ident_paths")
+        return {path for path, value in values.items() if value == "set"}
+
+    def _worktree_attribute(
+        self, pid: str, paths: Iterable[str], attribute: str, operation: str,
+    ) -> dict[str, str]:
         selected = self._snapshot_paths(paths)
-        operation = "worktree_encodings"
 
         def read() -> tuple[dict[str, str], dict[str, Any]]:
             listing = self._require_success(self._run(
-                ["check-attr", "-z", "--stdin", "working-tree-encoding"], worktree_id="main",
+                ["check-attr", "-z", "--stdin", attribute], worktree_id="main",
                 stdin=b"\0".join(selected) + b"\0", max_output_bytes=self.config.git.output_hard_limit_bytes,
             ), operation)
             parts = listing.stdout.split(b"\0")
             if (len(parts) != 3 * len(selected) + 1 or parts[-1] or tuple(parts[:-1:3]) != selected
                     or _sha256(listing.stdout) != listing.stdout_sha256
-                    or any(attr != b"working-tree-encoding" for attr in parts[1::3])):
-                raise GitError(GitErrorCode.COMMAND_FAILED.value, "incomplete Git encoding attributes")
-            encodings = {os.fsdecode(path): value.decode("ascii", errors="replace")
-                         for path, value in zip(selected, parts[2::3])
-                         if value not in {b"unspecified", b"unset"}}
-            return encodings, {"path_count": len(selected)}
+                    or any(attr != attribute.encode("ascii") for attr in parts[1::3])):
+                raise GitError(GitErrorCode.COMMAND_FAILED.value, "incomplete Git attributes")
+            values = {os.fsdecode(path): value.decode("ascii", errors="replace")
+                      for path, value in zip(selected, parts[2::3])
+                      if value not in {b"unspecified", b"unset"}}
+            state = self.provider.repository_state(worktree=self._worktree_path("main"))
+            return values, {"path_count": len(selected), "worktree_id": state.layout.worktree_id,
+                            "state_token": self._state_token(state).token}
 
         return self._read(
             pid, operation, read, extra={"path_count": len(selected), "paths_sha256": _sha256(b"\0".join(selected))},
@@ -6773,6 +6784,9 @@ class GitPrimitive:
 
     async def aworktree_encodings(self, pid: str, paths: Iterable[str]) -> dict[str, str]:
         return await self._async_call(self.worktree_encodings, pid, paths)
+
+    async def aworktree_ident_paths(self, pid: str, paths: Iterable[str]) -> set[str]:
+        return await self._async_call(self.worktree_ident_paths, pid, paths)
 
     async def aworktree_crlf_paths(
         self, pid: str, paths: Iterable[str], *, decoded_text_paths: Iterable[str] = (),

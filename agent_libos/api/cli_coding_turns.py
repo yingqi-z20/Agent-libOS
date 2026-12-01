@@ -12,11 +12,11 @@ from agent_libos.capability.lease import reusable_capabilities_only
 from agent_libos.human.terminal import terminal_safe_text
 from agent_libos.llm.interactive import coding_root, waiting_for_input
 from agent_libos.models import (
-    AgentProcess, DataFlowContext, DataFlowOutcome, DataSink, ObjectOwnerKind, ObjectRight, ObjectType,
+    AgentProcess, AuditRecord, DataFlowContext, DataFlowOutcome, DataSink, ObjectOwnerKind, ObjectRight, ObjectType,
     ProcessMessage, ProcessStatus, Provenance,
 )
 from agent_libos.models.exceptions import LibOSError, ValidationError
-from agent_libos.utils.ids import new_id
+from agent_libos.utils.ids import new_id, utc_now
 from .interactive_coding import coding_process_tree
 from .tui.errors import WorkbenchInputError
 from .tui.history import History, Turn, index_fingerprint
@@ -24,7 +24,7 @@ from .tui.presentation import TuiPresentation
 from .tui.tool_feedback import ToolFeedback
 from .tui.turn_context import add_history, user_flow
 from .tui.turn_evidence import TurnEvidence
-from .tui.workspace import LabeledText, Snapshot, capture_snapshot, turn_diff
+from .tui.workspace import LabeledText, Snapshot, capture_snapshot
 
 if TYPE_CHECKING:
     from agent_libos import Runtime
@@ -37,6 +37,8 @@ class CliCodingTurns:
         self._human = human
         self._channel = channel
         self._get_operation = runtime.uow.evidence.get_operation
+        self._wait_transitions = runtime.uow.evidence.list_message_wait_transitions
+        self._audit_page_size = runtime.config.gui.snapshot_event_limit
         self._operations = runtime.operations
         self._get_process = runtime.process.get
         self._scope = partial(coding_process_tree, runtime.uow.processes.list_child_processes)
@@ -113,15 +115,15 @@ class CliCodingTurns:
         except (LibOSError, OSError, UnicodeError):
             return None
 
-    def _patch(self, turn: Turn) -> LabeledText:
+    def _patch(self, turn: Turn, *, through: str | None = None, historical: bool = False) -> LabeledText:
         before = self.before.get(turn.id)
-        after = self._capture(turn, before) if before is not None else None
+        after = self._capture(turn, before) if before is not None and not historical else None
         refs = self.history.refs(turn.id)
         if ("snapshot_skipped", "finite_read_budget") in refs:
             return LabeledText("[turn baseline unavailable: finite external read budget]", DataFlowContext())
         if ("snapshot_skipped", "finite_subprocess_budget") in refs:
             return LabeledText("[turn baseline unavailable: finite subprocess budget]", DataFlowContext())
-        return turn_diff(before, after)
+        return self.evidence.patch(turn, self._scope(turn.pid), before, after, through=through)
 
     def _goal(self, pid: str, oid: str) -> tuple[str, DataFlowContext] | None:
         try:
@@ -221,18 +223,60 @@ class CliCodingTurns:
                 if not self._recover_input(turn):
                     return turn
                 turn = self.history.get_turn(turn.id)
-            if turn.status == "awaiting_input" or turn.status in {s.value for s in _TERMINAL}:
+            if turn.status in {s.value for s in _TERMINAL}:
+                return turn
+            refs = dict(self.history.refs(turn.id))
+            if turn.status == "awaiting_input" and refs.get("wait_generation") == str(p.state_generation):
+                return turn
+            for wait, message in self._external_wakes(pid, refs.get("sealed_at", turn.created_at)):
+                if turn.status == "awaiting_input":
+                    if refs.get("handoff_wait") != wait.record_id:
+                        continue
+                else:
+                    handoff = self.evidence.handoff_at(turn, wait, generation=wait.decision.get("state_generation"))
+                    if not handoff:
+                        continue
+                    self._seal(turn, "awaiting_input", handoff, historical=True)
+                turn = self.history.record_cli_wake(turn, message.message_id, message.created_at)
+                refs = dict(self.history.refs(turn.id))
+            if turn.status == "awaiting_input":
                 return turn
             refs = self.evidence.boundary(turn, p)
             if not refs:
                 return turn
             status = p.status.value if p.status in _TERMINAL else "awaiting_input"
-            patch = self._patch(turn)
-            self.history.save_patch(turn.id, patch.text, patch.flow)
-            refs.extend(self.evidence.freeze(turn, self._scope(pid), through=dict(refs)["sealed_at"]))
-            self.history.seal_turn(turn.id, status, refs)
-            self.before.pop(turn.id, None)
+            self._seal(turn, status, refs)
             return self.history.get_turn(turn.id)
+
+    def _seal(self, turn: Turn, status: str, refs: list[tuple[str, str]], *, historical: bool = False) -> None:
+        end = dict(refs)["sealed_at"]
+        patch = self._patch(turn, through=end, historical=historical)
+        self.history.save_patch(turn.id, patch.text, patch.flow)
+        refs.extend(self.evidence.freeze(turn, self._scope(turn.pid), through=end))
+        self.history.seal_turn(turn.id, status, refs)
+        self.before.pop(turn.id, None)
+
+    def _external_wakes(self, pid: str, since: str) -> Iterator[tuple[AuditRecord, ProcessMessage]]:
+        through = utc_now()
+        cursor = None
+        wait = None
+        expected = {"sender": f"human:{self._human}", "channel": self._channel}
+        while True:
+            page = self._wait_transitions(pid, since=since, through=through, after=cursor, limit=self._audit_page_size)
+            for record in page:
+                filters = {k: v for k, v in record.decision.get("filters", {}).items() if v is not None}
+                if record.action == "process.message.wait":
+                    wait = record if filters == expected and not record.decision.get("include_acked") else None
+                    continue
+                if wait is not None and filters == expected:
+                    messages = self._messages.list(pid, include_acked=True, message_ids=[record.decision["message_id"]],
+                                                   **expected, limit=1)
+                    if messages and messages[0].created_at >= wait.timestamp:
+                        yield wait, messages[0]
+                wait = None
+            if len(page) < self._audit_page_size:
+                return
+            cursor = (page[-1].timestamp, page[-1].record_id)
 
     def _confirm_input(self, turn: Turn, message: ProcessMessage) -> None:
         self.history.seal_turn(turn.id, "running", [("user", message.message_id), ("input_at", message.created_at)])

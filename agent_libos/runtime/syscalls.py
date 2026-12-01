@@ -40,6 +40,7 @@ from agent_libos.models.exceptions import (
     ValidationError,
 )
 from agent_libos.process_transition import ProcessTransitionService
+from agent_libos.llm.interactive import interactive_attachment
 from agent_libos.ports import AuditPort
 from agent_libos.tools.observability import sanitize_for_observability
 from agent_libos.runtime.syscall_descriptors import (
@@ -892,12 +893,14 @@ class LibOSSyscallSession:
                 self._remember_wait_state()
                 if self._is_durable_task_run_process():
                     raise
-                await self._wait_for_child_terminal(exc.child_pid)
+                if not await self._wait_for_child_terminal(exc.child_pid):
+                    raise
             except ProcessMessageWaitRequired as exc:
                 self._remember_wait_state()
                 if self._is_durable_task_run_process():
                     raise
-                await self._wait_for_process_message(exc.recipient_pid, exc.filters)
+                if not await self._wait_for_process_message(exc.recipient_pid, exc.filters):
+                    raise
 
     def _is_durable_task_run_process(self) -> bool:
         process = self._processes.get_process(self.pid)
@@ -937,6 +940,7 @@ class LibOSSyscallSession:
         )
 
     async def _resolve_human_request(self, request_id: str, *, allow_rejected: bool = False) -> None:
+        attachment = interactive_attachment()
         while True:
             request = self.runtime.human.get(request_id)
             if request.status == HumanRequestStatus.APPROVED:
@@ -945,30 +949,37 @@ class LibOSSyscallSession:
                 return
             if request.status != HumanRequestStatus.PENDING:
                 raise CapabilityDenied(f"human request was not approved: {request_id} status={request.status.value}")
-            if self._is_durable_task_run_process():
+            if self._is_durable_task_run_process() or (attachment is not None and attachment.detached):
                 raise HumanResponseRequired(
                     request_id=request_id,
                     message=(
                         f"{self.pid} is waiting for human answer to {request_id}"
                     ),
                 )
-            processed = await self.runtime.human.aprocess_next_terminal(
-                human=request.human,
-                auto_approve=self._human_run_context.auto_approve,
-                auto_policy=self._human_run_context.auto_policy,
-                auto_answer=self._human_run_context.auto_answer,
-            )
-            if processed is None:
-                await asyncio.sleep(self.runtime.scheduler.poll_interval_s)
+            # An attached CLI or TUI owns presentation and input for the request.
+            if attachment is None:
+                processed = await self.runtime.human.aprocess_next_terminal(
+                    human=request.human,
+                    auto_approve=self._human_run_context.auto_approve,
+                    auto_policy=self._human_run_context.auto_policy,
+                    auto_answer=self._human_run_context.auto_answer,
+                )
+                if processed is not None:
+                    continue
+            await asyncio.sleep(self.runtime.scheduler.poll_interval_s)
 
-    async def _wait_for_child_terminal(self, child_pid: str) -> None:
+    async def _wait_for_child_terminal(self, child_pid: str) -> bool:
+        attachment = interactive_attachment()
         while True:
             child = self.runtime.process.get(child_pid)
             if child.status in self.TERMINAL_STATUSES:
-                return
+                return True
+            if attachment is not None and attachment.detached:
+                return False
             await asyncio.sleep(self.runtime.scheduler.poll_interval_s)
 
-    async def _wait_for_process_message(self, pid: str, filters: dict[str, Any]) -> None:
+    async def _wait_for_process_message(self, pid: str, filters: dict[str, Any]) -> bool:
+        attachment = interactive_attachment()
         while True:
             messages = self.runtime.messages.unread(
                 pid,
@@ -980,7 +991,9 @@ class LibOSSyscallSession:
                 message_ids=filters.get("message_ids"),
             )
             if messages:
-                return
+                return True
+            if attachment is not None and attachment.detached:
+                return False
             await asyncio.sleep(self.runtime.scheduler.poll_interval_s)
 
     def _dispatch(self, name: str, args: dict[str, Any]) -> Any:

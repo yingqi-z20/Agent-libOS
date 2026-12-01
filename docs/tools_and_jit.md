@@ -169,8 +169,12 @@ the current page lacks room. To create a file, use `write_text_file` with
 The process reads the root `AGENTS.md` with reusable read authority and
 within its remaining read budget. Each new human turn rechecks previously
 visited guidance paths. Targeted reads complete before checking ancestor
-directories. When an authorized write discovers new scoped guidance, the
-process must review it before retrying. A read that discovers guidance in
+directories. When an authorized text write, Object export, or directory creation
+discovers new scoped guidance, the process must receive its excerpt in a
+successful model call before retrying. Long excerpts are shortened to fit the
+context budget, including the Object wrapper, and marked as truncated. If even
+a one-character excerpt cannot fit, the write reports `ProjectGuidanceContextTooSmall`
+until the Host provides sufficient context. A read that discovers guidance in
 a multi-action response ends that batch so the next request can include it.
 Automatic guidance requires clearance to reach the selected model without a
 separate release. Each excerpt records its source path and version and carries
@@ -178,9 +182,10 @@ the file's data-flow labels. User requests take priority. Verification uses the 
 command, the applicable repository guidance, or the nearest project test
 configuration. Commands go through `run_shell_command` and Host shell policy.
 The exit review includes actual command status and its timing relative to the
-last observed edit. If the process or a descendant subsequently ran a shell
-command that could have changed the workspace, the earlier receipt reports
-`workspace_change_unknown`. Its recorded exit status remains available.
+last observed edit. A later shell command or a Git worktree mutation with an
+unknown outcome can invalidate a prior check, including when a descendant ran
+the operation. The earlier receipt then reports `workspace_change_unknown`
+and retains its recorded exit status.
 [Full tool schemas](tool_contracts.md)
 
 ## On-Demand Tool Skills

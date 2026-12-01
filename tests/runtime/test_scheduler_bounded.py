@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +12,68 @@ from agent_libos.models.exceptions import ProcessRevisionConflict
 
 
 class TestBoundedScheduler:
+    def test_removed_pid_yields_its_remaining_budget_to_new_scope(self) -> None:
+        with closing(Runtime.open(":memory:")) as runtime:
+            first = runtime.process.spawn(goal="first selection")
+            second = runtime.process.spawn(goal="second selection")
+            scope = [first]
+
+            def quantum(pid: str) -> str:
+                if pid == first:
+                    scope[:] = [second]
+                else:
+                    runtime.process.exit(pid)
+                return pid
+
+            results = runtime.scheduler.run_until_idle(quantum, max_quanta=2, pids=lambda: scope)
+            assert sorted(results) == sorted([first, second])
+            assert runtime.process.get(first).status == ProcessStatus.RUNNABLE
+
+    def test_workbench_advances_child_spawned_and_waited_in_one_quantum(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agent_libos.api.tui.controller import Workbench
+        from agent_libos.api.tui.history import History
+        from agent_libos.substrate import LocalResourceProviderSubstrate
+
+        children: list[str] = []
+        child_quanta: list[str] = []
+        substrate = LocalResourceProviderSubstrate(tmp_path)
+        with (closing(Runtime.open(":memory:", substrate=substrate)) as runtime,
+              closing(History(tmp_path, ":memory:")) as history):
+            foreign = runtime.process.spawn(goal="another session")
+            runtime.scheduler.poll_interval_s = 0.001
+
+            async def quantum(pid: str):
+                if pid in children:
+                    child_quanta.append(pid)
+                    if len(child_quanta) == 2:
+                        runtime.process.exit(pid)
+                elif children:
+                    runtime.process.exit(pid)
+                else:
+                    child = runtime.process.spawn_child(pid, "waited work")
+                    children.append(child)
+                    process = runtime.process.get(pid)
+                    runtime.process_transitions.transition(
+                        pid, ProcessStatus.WAITING_EVENT, expected_revision=process.revision,
+                        expected_status=process.status, wait_state=ChildProcessWait(child_pid=child),
+                    )
+                    async with asyncio.timeout(10):
+                        while runtime.process.get(child).status != ProcessStatus.EXITED:
+                            await asyncio.sleep(runtime.scheduler.poll_interval_s)
+                return {"pid": pid}
+
+            monkeypatch.setattr(runtime, "arun_process_once", quantum)
+            with closing(Workbench(runtime, history)) as workbench:
+                workbench.set_trust(True)
+                turn = workbench.submit("wait for the child")
+                workbench._worker.submit(lambda: None).result(timeout=30)
+                assert history.get_turn(turn).status == "exited"
+                assert len(children) == 1
+                assert child_quanta == children * 2
+                assert runtime.process.get(foreign).status == ProcessStatus.RUNNABLE
+
     def test_bounded_run_spends_unblock_quantum_for_waited_child(self) -> None:
         runtime = Runtime.open("local")
         try:

@@ -19,7 +19,7 @@ from .errors import WorkbenchInputError
 from .presentation import terminal_text
 from .ui_dialogs import Choice, choice_prompt
 from .ui_labels import problem_text
-from .workspace import accepts_mention_after, mention_for_path
+from .workspace import FileChoices, accepts_mention_after, mention_for_path
 
 
 @dataclass(frozen=True)
@@ -103,7 +103,7 @@ class PromptBox(Vertical):
 
     def __init__(
         self, translate: Callable[[str, str], str], history_limit: int,
-        search: Callable[[str], Awaitable[list[str]]], command: Callable[[str], None],
+        search: Callable[[str], Awaitable[FileChoices]], command: Callable[[str], None],
         on_approval: Callable[[Exception], None],
     ) -> None:
         super().__init__(id="prompt")
@@ -311,7 +311,7 @@ class PromptBox(Vertical):
         if not current():
             return
         try:
-            paths = await self.search(query)
+            result = await self.search(query)
         except Exception as exc:
             if current():
                 if isinstance(exc, HumanApprovalRequired):
@@ -321,7 +321,9 @@ class PromptBox(Vertical):
                     self.show_choices([], problem_text(exc))
             return
         if current():
-            self.show_choices([Choice(path, path) for path in paths])
+            note = self.t("Search incomplete. Type a more specific directory.",
+                          "搜索结果不完整，请输入更具体的目录。") if result["truncated"] else ""
+            self.show_choices([Choice(path, path) for path in result["paths"]], note)
 
     def show_choices(self, choices: list[Choice], note: str = "") -> None:
         self.matches = choices
@@ -332,10 +334,10 @@ class PromptBox(Vertical):
         self.note.display = True
         if choices:
             self.options.highlighted = 0
-            self.note.update(self.t("↑↓ choose    Tab complete    Enter select    Esc close",
-                                    "↑↓ 选择    Tab 补全    Enter 确认    Esc 收起"))
-        else:
-            self.note.update(note or self.t("No matches  ·  Esc to close", "无匹配项  ·  Esc 收起"))
+            keys = self.t("↑↓ choose    Tab complete    Enter select    Esc close",
+                          "↑↓ 选择    Tab 补全    Enter 确认    Esc 收起")
+            note = f"{note}\n{keys}" if note else keys
+        self.note.update(note or self.t("No matches  ·  Esc to close", "无匹配项  ·  Esc 收起"))
 
     def accept(self, index: int | None, *, execute: bool) -> None:
         if (self.anchor is None or self.current_query() != self.query_text

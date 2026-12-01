@@ -34,12 +34,11 @@ class ToolFeedback:
     def __init__(
         self, runtime: Any, history: Any,
         snapshot_display: Callable[[str, str, DataFlowContext], DataFlowContext | None], *,
-        turn_for: Callable[[str, str], Turn | None] | None = None,
+        turn_for: Callable[[str, str], Turn | None],
         turn_end: Callable[[Turn], str | None] | None = None,
     ) -> None:
         self._snapshot = partial(result_snapshot, runtime)
-        self._manifests = runtime.authority_manifests
-        self._turn_for = turn_for or self._tui_turn
+        self._turn_for = turn_for
         self._turn_end = turn_end
         self._get_operation = runtime.uow.evidence.get_operation
         self._history = history
@@ -78,12 +77,6 @@ class ToolFeedback:
         if len(body) > self._limit:
             body = body[:self._limit] + "\n[truncated]"
         return status, terminal_text(body), flow
-
-    def _tui_turn(self, pid: str, started_at: str) -> Turn | None:
-        manifest = self._manifests.get_for_process(pid)
-        if manifest and manifest.issued_by == "tui.host":
-            return self._history.turn_at(manifest.metadata.get("tui_session"), pid, started_at)
-        return None
 
     def capture(self, pid: str, operation_id: str, name: str, result: Any, outcome: str) -> None:
         if not self._history.trusted or not result.result_handle:

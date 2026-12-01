@@ -249,6 +249,20 @@ class TerminalSessionStore:
                 raise ValidationError("TUI turn id reused with a different intent")
             return turn
 
+    def record_cli_wake(self, previous: Turn, message_id: str, created_at: str) -> Turn:
+        """Bind a previously sealed CLI turn's external wake to its actual input time."""
+        turn_id = "turn_" + index_fingerprint(previous.id, message_id)
+        with self._lock, self._sql:
+            self._sql.execute(
+                "INSERT OR IGNORE INTO turns VALUES (?,?,?,'cli',?,'running',?)",
+                (turn_id, previous.session_id, previous.profile_id, previous.pid, created_at),
+            )
+            self._sql.executemany("INSERT OR IGNORE INTO refs VALUES (?,?,?)", [
+                (turn_id, "user", message_id), (turn_id, "input_at", created_at),
+            ])
+            row = self._sql.execute("SELECT * FROM turns WHERE id=?", (turn_id,)).fetchone()
+            return Turn(*row)
+
     def bind_pid(self, turn_id: str, pid: str, *, pending_input: tuple[str, str] | None = None) -> None:
         status = "unknown" if pending_input else "running"
         with self._lock, self._sql:

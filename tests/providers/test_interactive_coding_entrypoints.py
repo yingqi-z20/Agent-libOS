@@ -825,3 +825,253 @@ def test_concurrent_retries_after_reopen_restore_one_cli_successor(tmp_path, mon
         assert rt.process.get(staged.pid).status == ProcessStatus.RUNNABLE
         rt.process.exit(staged.pid)
         assert restart_coding(rt, pid, "next task", "owner", "human") == staged.pid
+
+
+def test_cli_stop_cancels_live_descendants_after_parent_handoff(tmp_path):
+    from agent_libos.api.interactive_coding import stop_coding
+    from agent_libos.models.exceptions import ProcessMessageWaitRequired
+
+    with closing(Runtime.open("local", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        root = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="parent")
+        child = rt.process.spawn_child(root, "delegated work")
+        grandchild = rt.process.spawn_child(child, "nested work")
+        rt.process.cancel(child, "retire the intermediate parent")
+        with pytest.raises(ProcessMessageWaitRequired):
+            rt.messages.receive(root, sender="human:owner", channel="human", block=True)
+        assert stop_coding(rt, rt.process.get(root), "owner", "human")
+        assert rt.process.get(grandchild).status == ProcessStatus.KILLED
+        assert rt.process.get(root).status == ProcessStatus.KILLED
+
+
+@pytest.mark.parametrize("already_handed_off", [False, True])
+def test_cli_reattach_recovers_standalone_message_as_a_new_turn(tmp_path, monkeypatch, already_handed_off):
+    from agent_libos.api.cli_coding_turns import CliCodingTurns
+    from agent_libos.models.exceptions import ProcessMessageWaitRequired
+
+    workspace, home, db = tmp_path / "repo", tmp_path / "home", tmp_path / "runtime.sqlite"
+    workspace.mkdir()
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    substrate = LocalResourceProviderSubstrate(workspace)
+    substrate.human.output_sink = lambda _: None
+
+    def handoff(rt, pid):
+        rt.human.output(pid, "Ready for the next request.")
+        with pytest.raises(ProcessMessageWaitRequired):
+            rt.messages.receive(pid, block=True, sender="human:owner", channel="human")
+
+    with closing(Runtime.open(db, substrate=substrate)) as rt, closing(CliCodingTurns(rt, db, "owner", "human")) as journal:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="first task",
+                               capabilities=[{"resource": "human:owner", "rights": ["write"]}])
+        first = journal.observe(pid)
+        handoff(rt, pid)
+        assert journal.observe(pid).status == "awaiting_input"
+        first_refs = journal.history.refs(first.id)
+
+    with closing(Runtime.open(db, substrate=substrate)) as rt:
+        unrelated = rt.human.send_process_message(pid, "other channel", human="owner", channel="elsewhere")
+        msg = rt.human.send_process_message(pid, "standalone follow-up", human="owner", channel="human")
+        if already_handed_off:
+            rt.messages.ack(pid, [msg.message_id])
+            handoff(rt, pid)
+
+    with closing(Runtime.open(db, substrate=substrate)) as rt, closing(CliCodingTurns(rt, db, "owner", "human")) as journal:
+        second = journal.observe(pid)
+        assert second.id != first.id and second.created_at == msg.created_at
+        assert second.status == ("awaiting_input" if already_handed_off else "running")
+        assert ("user", msg.message_id) in journal.history.refs(second.id)
+        assert ("user", unrelated.message_id) not in journal.history.refs(second.id)
+        assert journal.history.refs(first.id) == first_refs
+        assert journal.observe(pid).id == second.id
+        journal.send(pid, "one more request", human="owner", channel="human")
+        assert len(journal.summaries()) == (3 if already_handed_off else 2)
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_cli_reattach_recovers_each_offline_handoff(tmp_path, monkeypatch, terminal):
+    from agent_libos.api.cli_coding_turns import CliCodingTurns
+    from agent_libos.models.exceptions import ProcessMessageWaitRequired
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    db = tmp_path / "runtime.sqlite"
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    with closing(Runtime.open(db, substrate=LocalResourceProviderSubstrate(workspace))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="first task",
+                               capabilities=[{"resource": "human:owner", "rights": ["write"]}])
+
+        def wait():
+            with pytest.raises(ProcessMessageWaitRequired):
+                rt.messages.receive(pid, block=True, sender="human:owner", channel="human")
+
+        with closing(CliCodingTurns(rt, db, "owner", "human")) as journal:
+            first = journal.observe(pid)
+            rt.human.output(pid, "initial reply")
+            wait()
+            if not terminal:
+                assert journal.observe(pid).status == "awaiting_input"
+
+        rounds = []
+        for index in range(2):
+            message = rt.human.send_process_message(pid, f"follow-up {index}", human="owner", channel="human")
+            rt.messages.ack(pid, [message.message_id])
+            output = rt.human.output(pid, f"reply {index}")
+            rounds.append((message, output["request_id"]))
+            if terminal and index == 1:
+                rt.process.cancel(pid, "finished offline")
+            else:
+                wait()
+
+        with closing(CliCodingTurns(rt, db, "owner", "human")) as journal:
+            journal._audit_page_size = 1  # Wait and wake arrive on different pages.
+            last = journal.observe(pid)
+            assert journal.observe(pid) == last
+            initial, second, third = journal.history.turns(first.session_id)
+            assert initial.id == first.id and third == last
+            for turn, (msg, output_id) in zip((second, third), rounds, strict=True):
+                refs = journal.history.refs(turn.id)
+                assert turn.created_at == msg.created_at
+                assert [value for kind, value in refs if kind == "user"] == [msg.message_id]
+                assert [value for kind, value in refs if kind == "human_request"] == [output_id]
+                if turn.status == "awaiting_input":
+                    assert ("handoff_output", output_id) in refs
+            assert second.status == "awaiting_input"
+            assert third.status == ("killed" if terminal else "awaiting_input")
+
+
+@pytest.mark.parametrize("line", ["/exit", None])
+def test_cli_detach_interrupts_pending_model_and_preserves_retry(tmp_path, monkeypatch, line):
+    import threading
+    from agent_libos.api.interactive_coding import can_retry_model
+
+    started = threading.Event()
+    interrupted = threading.Event()
+
+    class WaitingModel:
+        async def acomplete_action(self, messages, tools, **kwargs):
+            started.set()
+            try:
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=8)
+            except asyncio.CancelledError:
+                interrupted.set()
+                raise
+
+    with closing(Runtime.open("local", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="work")
+        rt.llm.client = WaitingModel()
+
+        async def detach(queue):
+            assert await asyncio.to_thread(started.wait, 5)
+            queue.put_nowait(line)
+
+        monkeypatch.setattr(cli, "_start_interactive_input_thread", lambda loop, queue, _: loop.create_task(detach(queue)))
+        result = asyncio.run(cli._run_interactive_command(
+            rt, SimpleNamespace(pid=pid, max_quanta=1, human="owner", message_channel="human")))
+        assert interrupted.is_set() and can_retry_model(rt, rt.process.get(pid))
+        assert result["target_pid"] == pid and len(rt.store.list_llm_calls(pid)) == 1
+
+
+def test_cli_detaches_from_mailbox_syscall_and_keeps_wakeable_wait(tmp_path, monkeypatch):
+    from agent_libos.models.exceptions import ProcessMessageWaitRequired
+    from agent_libos.runtime.syscalls import LibOSSyscallSession
+
+    with closing(Runtime.open("local", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="wait for instructions")
+
+        async def wait_for_input(target):
+            with pytest.raises(ProcessMessageWaitRequired):
+                await LibOSSyscallSession(rt, target).handle("process.receive_messages", {
+                    "sender": "human:owner", "channel": "human", "block": True})
+            return {"waiting_message": True}
+
+        monkeypatch.setattr(rt, "arun_process_once", wait_for_input)
+
+        async def detach(queue):
+            while not waiting_for_input(rt.process.get(pid), "owner", "human"):
+                await asyncio.sleep(0.01)
+            queue.put_nowait("/exit")
+
+        monkeypatch.setattr(cli, "_start_interactive_input_thread", lambda loop, queue, _: loop.create_task(detach(queue)))
+        result = asyncio.run(asyncio.wait_for(cli._run_interactive_command(
+            rt, SimpleNamespace(pid=pid, max_quanta=1, human="owner", message_channel="human")), timeout=6))
+        assert result["results"] == [{"waiting_message": True}]
+        assert waiting_for_input(rt.process.get(pid), "owner", "human")
+        rt.human.send_process_message(pid, "wake up", human="owner", channel="human")
+        assert rt.process.get(pid).status == ProcessStatus.RUNNABLE
+
+
+def test_cli_detach_drains_dispatched_filesystem_write(tmp_path, monkeypatch):
+    import threading
+    from agent_libos.llm.interactive import interactive_attachment
+
+    dispatched = threading.Event()
+    with closing(Runtime.open("local", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="edit",
+                               capabilities=[{"resource": rt.filesystem.workspace_resource(), "rights": ["write"]}])
+        provider_write = rt.substrate.filesystem.write_text
+
+        def slow_write(*args, **kwargs):
+            import time
+            dispatched.set()
+            deadline = time.monotonic() + 5
+            attachment = interactive_attachment()
+            while not attachment.detached:
+                if time.monotonic() >= deadline:
+                    raise AssertionError("CLI did not detach during the provider write")
+                time.sleep(0.01)
+            return provider_write(*args, **kwargs)
+
+        monkeypatch.setattr(rt.substrate.filesystem, "write_text", slow_write)
+
+        async def edit_file(target):
+            await asyncio.to_thread(rt.filesystem.write_text, target, "done.txt", "finished")
+            return {"wrote_file": True}
+
+        async def detach(queue):
+            assert await asyncio.to_thread(dispatched.wait, 5)
+            queue.put_nowait("/exit")
+
+        monkeypatch.setattr(rt, "arun_process_once", edit_file)
+        monkeypatch.setattr(cli, "_start_interactive_input_thread", lambda loop, queue, _: loop.create_task(detach(queue)))
+        result = asyncio.run(cli._run_interactive_command(
+            rt, SimpleNamespace(pid=pid, max_quanta=1, human="owner", message_channel="human")))
+        assert result["results"] == [{"wrote_file": True}]
+        assert (tmp_path / "done.txt").read_text() == "finished"
+
+
+@pytest.mark.parametrize("reply", ["/exit", "/answer ready"])
+def test_cli_owns_input_for_blocking_human_syscall(tmp_path, monkeypatch, reply):
+    from agent_libos.models.exceptions import HumanResponseRequired
+    from agent_libos.runtime.syscalls import LibOSSyscallSession
+
+    with closing(Runtime.open("local", substrate=LocalResourceProviderSubstrate(tmp_path))) as rt:
+        pid = rt.process.spawn(image=rt.config.runtime.coding_image_id, goal="ask a question",
+                               capabilities=[{"resource": "human:owner", "rights": ["write"]}])
+        state = {}
+        present = rt.human.present_terminal_request
+
+        def presented(request, **kwargs):
+            result = present(request, **kwargs)
+            state["queue"].put_nowait(reply)
+            return result
+
+        monkeypatch.setattr(rt.human, "present_terminal_request", presented)
+        monkeypatch.setattr(rt.human, "aprocess_next_terminal", lambda **kwargs: pytest.fail("concurrent terminal read"))
+        monkeypatch.setattr(cli, "_start_interactive_input_thread", lambda loop, queue, _: state.update(queue=queue))
+
+        async def ask(target):
+            try:
+                return await LibOSSyscallSession(rt, target).handle("human.ask", {"question": "Ready?"})
+            except HumanResponseRequired as exc:
+                return {"request_id": exc.request_id, "status": "pending"}
+
+        monkeypatch.setattr(rt, "arun_process_once", ask)
+        result = asyncio.run(asyncio.wait_for(cli._run_interactive_command(
+            rt, SimpleNamespace(pid=pid, max_quanta=1, human="owner", message_channel="human")), timeout=8))
+        response, = result["results"]
+        if reply == "/exit":
+            assert response["status"] == "pending"
+            assert rt.process.get(pid).status == ProcessStatus.WAITING_HUMAN
+            assert rt.human.get(response["request_id"]).status.value == "pending"
+        else:
+            assert response["answer"] == "ready"

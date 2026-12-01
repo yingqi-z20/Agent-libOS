@@ -5603,8 +5603,7 @@ class RuntimeBuilder(Generic[RuntimeT]):
                 blocking_work=host.blocking_work,
                 task_runs=host.task_runs,
                 file_resource_resolver=host.filesystem.resource_for,
-                load_project_guidance=host.coding_guidance.root,
-                scoped_guidance_revision=host.coding_guidance.scoped_revision,
+                project_guidance=host.coding_guidance,
                 host_semantic_result_observer=(
                     host.semantic_runtime_flow.observe_model_output
                 ),

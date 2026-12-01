@@ -16,7 +16,6 @@ from agent_libos.config import DEFAULT_CONFIG
 from agent_libos.models import (
     ChildProcessWait,
     FailedProcessOutcome,
-    ProcessExecutionToken,
     ProcessStatus,
     ResourceUsage,
 )
@@ -243,6 +242,7 @@ class AsyncProcessScheduler:
                 return _budget_exhausted(quanta_used, effective_max_quanta)
 
         def process_loop(pid: str, *, initial_reserved: bool) -> list[Any]:
+            nonlocal quanta_used
             process_results: list[Any] = []
             has_reservation = initial_reserved
             while has_reservation or reserve_quantum():
@@ -251,9 +251,13 @@ class AsyncProcessScheduler:
                 if process is None or process.status != ProcessStatus.RUNNABLE:
                     break
                 try:
-                    process_results.append(
-                        self._run_quantum(pid, quantum, pids=self._current_run_scope(pids))
-                    )
+                    scope = self._current_run_scope(pids)
+                    if scope is not None and pid not in scope:
+                        # Let a newly admitted PID use this unspent reservation.
+                        with quanta_lock:
+                            quanta_used -= 1
+                        break
+                    process_results.append(self._run_quantum(pid, quantum))
                 except _QuantumCancelled:
                     raise
                 except Exception as exc:
@@ -481,10 +485,8 @@ class AsyncProcessScheduler:
         self,
         pid: str,
         quantum: Quantum,
-        *,
-        pids: frozenset[str] | None = None,
     ) -> Any:
-        execution_token = self._claim_runnable_process(pid, pids=pids)
+        execution_token = self.store.claim_execution(pid, owner_id=self.owner_id)
         if execution_token is None:
             return None
         started_at = time.perf_counter()
@@ -643,16 +645,6 @@ class AsyncProcessScheduler:
         if primary_error is not None:
             raise primary_error
         return result
-
-    def _claim_runnable_process(
-        self,
-        pid: str,
-        *,
-        pids: frozenset[str] | None = None,
-    ) -> ProcessExecutionToken | None:
-        if pids is not None and pid not in pids:
-            return None
-        return self.store.claim_execution(pid, owner_id=self.owner_id)
 
     @staticmethod
     def _normalize_pid_scope(

@@ -1,4 +1,5 @@
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -164,3 +165,148 @@ def test_legacy_provider_listing_remains_authoritative_for_paged_search(workspac
     assert not runtime.filesystem.supports_directory_paging
     hits = _pages(runtime, pid, GlobArgs(pattern="*.txt"))
     assert [hit["path"] for hit in hits] == ["public.txt"]
+
+
+@pytest.mark.parametrize("args", [GlobArgs(pattern="*.py", limit=1), GrepArgs(pattern="match", limit=1)])
+def test_dense_results_do_not_read_the_rest_of_the_directory_for_each_page(workspace, monkeypatch, args):
+    root, runtime, pid, _ = workspace
+    for index in range(50):
+        (root / f"file{index:02}.py").write_text("match\n")
+    provider = runtime.filesystem.provider
+    read_page = provider.list_directory_page
+    observed = []
+
+    def counted_page(*args, **kwargs):
+        page = read_page(*args, **kwargs)
+        observed.append(len(page))
+        return page
+
+    monkeypatch.setattr(provider, "list_directory_page", counted_page)
+    for index in range(3):
+        result = WorkspaceSearch(runtime, pid, ".", args, grep=isinstance(args, GrepArgs)).run()
+        assert [hit["path"] for hit in result["matches"]] == [f"file{index:02}.py"]
+        args = type(args)(**{**args.model_dump(), "cursor": result["cursor"]})
+    # Includes the provider's lookahead and grep's inclusive line cursor.
+    assert max(observed) <= 3
+    assert sum(observed) <= 12
+
+
+def test_sparse_match_continues_across_windows_with_the_same_ignore_rules(workspace):
+    root, runtime, pid, _ = workspace
+    (root / ".gitignore").write_text("ignored*.py\n")
+    for index in range(20):
+        (root / f"ignored{index}.py").touch()
+    (root / "z.py").touch()
+    result = WorkspaceSearch(runtime, pid, ".", GlobArgs(pattern="*.py", limit=2), grep=False).run()
+    assert result == {"matches": [{"path": "z.py"}], "cursor": None, "incomplete": False, "reasons": []}
+
+
+@pytest.mark.parametrize("args", [GlobArgs(pattern="*.py", limit=1), GrepArgs(pattern="match", limit=1)],
+                         ids=["glob", "grep"])
+def test_paged_search_distinguishes_absent_and_unreadable_ignore_files(workspace, args):
+    root, runtime, pid, _ = workspace
+    for name in ("a.py", "b.py"):
+        (root / name).write_text("match\n")
+    resource = runtime.filesystem.resource_for(".gitignore")
+    runtime.capability.issue_trusted(pid, resource, ["read"], issued_by="host", effect="deny")
+
+    def search(page):
+        return WorkspaceSearch(runtime, pid, ".", page, grep=isinstance(page, GrepArgs)).run()
+
+    first = search(args)
+    assert [hit["path"] for hit in first["matches"]] == ["a.py"]
+    resume = type(args)(**{**args.model_dump(), "cursor": first["cursor"]})
+    assert [hit["path"] for hit in search(resume)["matches"]] == ["b.py"]
+    (root / ".gitignore").write_text("b.py\n")
+    for page in (args, resume):
+        result = search(page)
+        assert result["matches"] == [] and "unavailable directory or ignore rules" in result["reasons"]
+    assert not runtime.store.list_audit(actor=pid, target=resource, action="primitive.filesystem.read_bytes")
+
+
+def test_search_advances_past_a_window_of_only_non_utf8_names(workspace, monkeypatch):
+    root, runtime, pid, _ = workspace
+    for name in ("a", "b", "c.py"):
+        (root / name).touch()
+    provider = runtime.filesystem.provider
+    read_page = provider.list_directory_page
+
+    def with_invalid_names(path, **options):
+        return [replace(entry, name=entry.name + "\udcff", path=entry.path + "\udcff")
+                if entry.name in {"a", "b"} else entry for entry in read_page(path, **options)]
+
+    monkeypatch.setattr(provider, "list_directory_page", with_invalid_names)
+    result = WorkspaceSearch(runtime, pid, ".", GlobArgs(pattern="*.py", limit=1), grep=False).run()
+    assert result["matches"] == [{"path": "c.py"}]
+    assert "non-UTF-8 file names skipped" in result["reasons"]
+
+
+def test_permission_errors_skip_unreadable_files_and_directories_but_keep_sibling_matches(workspace, monkeypatch):
+    root, runtime, pid, _ = workspace
+    for name in ("a.txt", "b.txt", "z.txt"):
+        (root / name).write_text("match\n")
+    (root / "c").mkdir()
+    (root / "c/unreadable.txt").write_text("match\n")
+    provider = runtime.filesystem.provider
+    read_bytes = provider.read_bytes
+    read_page = provider.list_directory_page
+
+    def read_file(path, **options):
+        if path.relative == "b.txt":
+            raise PermissionError("file permission denied")
+        return read_bytes(path, **options)
+
+    def read_directory(path, **options):
+        if path.relative == "c":
+            raise PermissionError("directory permission denied")
+        return read_page(path, **options)
+
+    monkeypatch.setattr(provider, "read_bytes", read_file)
+    monkeypatch.setattr(provider, "list_directory_page", read_directory)
+    result = WorkspaceSearch(runtime, pid, ".", GrepArgs(pattern="match"), grep=True).run()
+    assert [hit["path"] for hit in result["matches"]] == ["a.txt", "z.txt"]
+    assert result["incomplete"] and result["cursor"] is None
+    assert set(result["reasons"]) == {"access restricted or file disappeared", "unavailable directory or ignore rules"}
+
+
+def test_resuming_an_unreadable_directory_still_searches_later_siblings(workspace, monkeypatch):
+    root, runtime, pid, _ = workspace
+    (root / "a").mkdir()
+    (root / "a/file").write_text("match\nmatch\n")
+    (root / "b").write_text("match\n")
+    args = GrepArgs(pattern="match", limit=1)
+    first = WorkspaceSearch(runtime, pid, ".", args, grep=True).run()
+    assert first["cursor"]["path"] == "a/file"
+    provider = runtime.filesystem.provider
+    read_page = provider.list_directory_page
+
+    def read_directory(path, **options):
+        if path.is_root and options["start"] == "a" and options["inclusive"]:
+            raise PermissionError("resumed edge unavailable")
+        return read_page(path, **options)
+
+    monkeypatch.setattr(provider, "list_directory_page", read_directory)
+    resumed = GrepArgs(pattern="match", limit=2, cursor=first["cursor"])
+    result = WorkspaceSearch(runtime, pid, ".", resumed, grep=True).run()
+    assert [hit["path"] for hit in result["matches"]] == ["b"]
+    assert result["cursor"] is None and result["incomplete"]
+
+
+def test_ordered_windows_report_unrepresentable_names_even_when_subsequent_windows_finish(workspace, monkeypatch):
+    root, runtime, pid, _ = workspace
+    for name in ("a", "b", "c", "d.py"):
+        (root / name).touch()
+    provider = runtime.filesystem.provider
+    read_page = provider.list_directory_page
+
+    def read_directory(path, **options):
+        entries = read_page(path, **options)
+        if options["start"] == "":
+            entries[0] = replace(entries[0], name="a\udcff", path="a\udcff")
+        return entries
+
+    monkeypatch.setattr(provider, "list_directory_page", read_directory)
+    result = WorkspaceSearch(runtime, pid, ".", GlobArgs(pattern="*.py", limit=2), grep=False).run()
+    assert [hit["path"] for hit in result["matches"]] == ["d.py"]
+    assert result["cursor"] is None and result["incomplete"]
+    assert "non-UTF-8 file names skipped" in result["reasons"]

@@ -122,8 +122,12 @@ Approval cards sit above the composer while you scroll the conversation. Use
 Tab or Shift+Tab to focus a card, review its operation and target, move between
 its choices with ← and →, then press Enter on the intended decision. The review panel opens beside the conversation
 at 100 columns or more and fills smaller terminals. Resizing preserves the
-selected file. A turn's patch covers its execution interval, including
-concurrent edits made during that time.
+selected file. A turn's patch compares the workspace at the start and end of
+execution, including concurrent edits visible in those snapshots. In a Git
+repository it also lists files written or deleted by that turn's filesystem
+primitives when their contents fall outside both snapshots, such as ignored
+files. These entries carry the recorded path and indicate that the baseline
+is unavailable. Changes made by other programs to ignored files may be absent.
 
 Trust applies to the displayed project directory. It grants workspace reads
 and writes and local Git inspection. Deletion and shell execution use separate
@@ -1170,6 +1174,10 @@ a question and a blocking receive for `--human` on `--message-channel`. Send a
 follow-up at the same prompt. The PID keeps its context and remaining model
 budget while waiting. Ask it to end the session to run its cumulative completion
 review. Use `/exit` to detach and reattach later with the same database and PID.
+On reattachment the CLI reconstructs each turn that started with a standalone
+`message` waking the recorded human/channel wait. It uses that message's delivery
+time and the corresponding reply and wait to bound the review. A workspace
+snapshot missed while detached is unavailable.
 
 Plain text sends a normal message unless a human question or approval is
 pending, in which case it answers that request.
@@ -1195,7 +1203,9 @@ Interactive slash commands:
 - `/allow` and `/ask`: permission requests only; they map to `always_allow` and
   `ask_each_time`. `allow_once` is not a terminal response policy. A command
   that is not valid for the displayed request leaves that request pending.
-- `/exit`: leave the interactive loop.
+- `/exit` or end-of-input detaches from a coding process. An interrupted model
+  call can be retried with `/retry` after reattachment. A blocked mailbox
+  receive remains wakeable, and dispatched operations finish before shutdown.
 
 Turn reviews include authorized edits and command receipts from the selected
 coding PID and its descendants during that turn. A later command on the same

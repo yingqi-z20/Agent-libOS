@@ -8,6 +8,9 @@ from agent_libos.models import AuditRecord, DataFlowContext, ObjectRight, Object
 from agent_libos.models.exceptions import CapabilityDenied, NotFound, ValidationError
 
 
+_WORKTREE_OPERATIONS = {"switch", "integrate", "worktree", "apply_patch", "pull", "merge_pull_request"}
+
+
 def command_status(outcome: str, payload: dict | None) -> str:
     error = (payload or {}).get("error")
     if isinstance(error, dict) and error.get("code") == "timeout":
@@ -73,32 +76,51 @@ def _is_workspace_edit(record: AuditRecord) -> bool:
         return decision.get("mode") == "hard"
     if operation == "stash":
         return decision.get("action") in {"push", "apply", "pop"}
-    return operation in {"switch", "integrate", "worktree", "apply_patch", "pull", "merge_pull_request"}
+    return operation in _WORKTREE_OPERATIONS
 
 
-def _latest_actor_changes(runtime: Any, pid: str) -> tuple[str, str]:
+def _uncertain_git_write(record: AuditRecord) -> bool:
+    if record.action not in {
+        "primitive.git.mutate.failed", "primitive.git.fetch.failed", "primitive.git.pull_request.failed",
+    }:
+        return False
+    decision = record.decision or {}
+    if decision.get("effect_outcome") != "unknown":
+        return False
+    phase = str(decision.get("phase", "")).removesuffix("_phase_evidence")
+    # After a successful provider call, a settlement failure only names the
+    # SDK phase, so the original mutation cannot be ruled out.
+    return phase in _WORKTREE_OPERATIONS or phase in {
+        "restore", "reset", "stash", "clean", "caller_failed_after_provider", "protocol_incomplete", "capability_commit",
+    }
+
+
+def _latest_actor_changes(runtime: Any, pid: str) -> tuple[str, str, str]:
     page_size = runtime.config.runtime.operation_recovery_page_size
     cursor = None
     last_shell = ""
+    last_unknown_git = ""
     while True:
         records = runtime.uow.evidence.list_audit(actor=pid, limit=page_size, before_record_id=cursor)
         # Limited audit pages arrive oldest first. Walk back to the first
         # applicable completion without loading the process's entire history.
         for record in reversed(records):
             if _is_workspace_edit(record):
-                return record.timestamp, last_shell
+                return record.timestamp, last_shell, last_unknown_git
+            if not last_unknown_git and _uncertain_git_write(record):
+                last_unknown_git = record.timestamp
             if not last_shell and record.action.startswith("primitive.shell."):
                 if record.action == "primitive.shell.run" or (record.decision or {}).get("effect_outcome") == "unknown":
                     last_shell = record.timestamp
         if len(records) < page_size:
-            return "", last_shell
+            return "", last_shell, last_unknown_git
         cursor = records[0].record_id
 
 
 def _latest_workspace_changes(runtime: Any, pid: str) -> tuple[str, str, str]:
     """Children share the Runtime workspace even after they finish."""
     latest = ""
-    own_shell = child_shell = ""
+    own_shell = other_possible_change = ""
     pending = [pid]
     seen: set[str] = set()
     while pending:
@@ -106,14 +128,15 @@ def _latest_workspace_changes(runtime: Any, pid: str) -> tuple[str, str, str]:
         if actor in seen:
             continue
         seen.add(actor)
-        edit, shell = _latest_actor_changes(runtime, actor)
+        edit, shell, unknown_git = _latest_actor_changes(runtime, actor)
         latest = max(latest, edit)
+        other_possible_change = max(other_possible_change, unknown_git)
         if actor == pid:
             own_shell = shell
         else:
-            child_shell = max(child_shell, shell)
+            other_possible_change = max(other_possible_change, shell)
         pending.extend(p.pid for p in runtime.uow.processes.list_child_processes(actor))
-    return latest, own_shell, child_shell
+    return latest, own_shell, other_possible_change
 
 
 def coding_verification(runtime: Any, pid: str) -> list[dict]:
@@ -126,7 +149,7 @@ def coding_verification(runtime: Any, pid: str) -> list[dict]:
     )
     if not commands:
         return []
-    latest_edit, own_shell, child_shell = _latest_workspace_changes(runtime, pid)
+    latest_edit, own_shell, other_possible_change = _latest_workspace_changes(runtime, pid)
     links = evidence.list_operation_evidence(operation_ids=[op.operation_id for op in commands], evidence_types=["tool_call"])
     oids = {link.operation_id: link.metadata.get("result_oid") for link in links if link.role == "result"}
     profile = runtime.process.get(pid).llm_profile_id or runtime.config.llm.default_profile_id
@@ -139,7 +162,7 @@ def coding_verification(runtime: Any, pid: str) -> list[dict]:
         # A shell can write outside the instrumented filesystem primitives. Its
         # own provider receipt precedes the completion of the enclosing tool.
         if timing not in {"before_latest_edit", "overlaps_latest_edit"} and (
-            own_shell > (op.completed_at or op.started_at) or child_shell > op.started_at
+            own_shell > (op.completed_at or op.started_at) or other_possible_change > op.started_at
         ):
             timing = "workspace_change_unknown"
         record = {"receipt_id": op.operation_id, "timing": timing, "status": command_status(op.outcome.value, None)}

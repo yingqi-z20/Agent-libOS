@@ -55,6 +55,8 @@ def test_git_preimage_requires_read_and_preserves_lineage(tmp_path: Path, monkey
         with pytest.raises(CapabilityDenied):
             runtime.git.worktree_encodings(observer, ["file"])
         with pytest.raises(CapabilityDenied):
+            runtime.git.worktree_ident_paths(observer, ["file"])
+        with pytest.raises(CapabilityDenied):
             runtime.git.worktree_tracks_file_mode(observer)
         readonly = runtime.process.spawn(goal="read without diff authority")
         runtime.capability.issue_trusted(readonly, "git:workspace", ["read"], issued_by="host")
@@ -91,6 +93,15 @@ def test_git_preimage_requires_read_and_preserves_lineage(tmp_path: Path, monkey
         assert any(r.action == "primitive.git.worktree_encodings" and r.actor == observer for r in records)
         assert any(r.action == "primitive.git.read_commit_file" and r.actor == observer for r in records)
         assert any(r.target == "git:workspace" and r.decision.get("allowed") is False for r in records)
+        original_run = runtime.git._run
+        def change_index_after_attribute_read(args, **kwargs):
+            result = original_run(args, **kwargs)
+            if args[0] == "check-attr":
+                subprocess.run(["git", "add", ".gitattributes"], cwd=root, check=True)
+            return result
+        monkeypatch.setattr(runtime.git, "_run", change_index_after_attribute_read)
+        with pytest.raises(CapabilityDenied, match="carrier changed during read"):
+            runtime.git.worktree_encodings(observer, ["file"])
     finally:
         runtime.shutdown()
 

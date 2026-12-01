@@ -285,6 +285,73 @@ def test_detach_interrupts_pending_model_call_and_releases_runtime(tmp_path):
         assert can_retry_model(reopened, reopened.process.get(pid))
 
 
+def test_stop_interrupts_only_the_selected_turn_and_releases_its_worker(tmp_path):
+    started, interrupted, restarted = threading.Event(), threading.Event(), threading.Event()
+
+    class WaitingModel:
+        async def acomplete_action(self, messages, tools, **kwargs):
+            first = not started.is_set()
+            (started if first else restarted).set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if first:
+                    interrupted.set()
+                raise
+
+    with _runtime(tmp_path) as (rt, history), closing(Workbench(rt, history)) as bench:
+        rt.llm.client = WaitingModel()
+        bench.set_trust(True)
+        first = bench.submit("First task")
+        session_id = history.get_turn(first).session_id
+        assert started.wait(_MODEL_PREPARATION_TIMEOUT_S)
+        bench.new_session()
+        queued = bench.submit("Queued task")
+        bench.stop(queued)
+        assert history.get_turn(queued).status == "killed"
+        assert not interrupted.is_set()
+        bench.select_session(session_id)
+        bench.stop(first)
+        assert interrupted.wait(2)
+        assert history.get_turn(first).status == "killed"
+        bench.submit("/restart Next task")
+        assert restarted.wait(_MODEL_PREPARATION_TIMEOUT_S)
+
+
+def test_descendant_command_detail_is_visible_only_in_its_own_turn(tmp_path, monkeypatch):
+    from agent_libos.skills.builtin_catalog import get_builtin_skill_catalog
+    from tests.support.checkpoints import ClassifiedShellProvider
+
+    substrate = LocalResourceProviderSubstrate(tmp_path)
+    substrate.shell = ClassifiedShellProvider()
+    with (closing(Runtime.open("local", substrate=substrate)) as rt, closing(History(tmp_path, "local")) as history,
+          closing(Workbench(rt, history)) as bench):
+        monkeypatch.setattr(bench, "_schedule", lambda _: None)
+        bench.set_trust(True)
+        turn = history.get_turn(bench.submit("Review delegated work"))
+        child = rt.process.spawn_child(turn.pid, "review")
+        writer = rt.process.spawn_child(child, "run a check")
+        other = rt.process.spawn(goal="unrelated work")
+        catalog = get_builtin_skill_catalog()
+        skill = catalog.get(catalog.skill_for_tool("run_shell_command"))
+        steps = []
+        for pid in (writer, other):
+            rt.shell.grant_policy(pid, rt.config.shell.allowlist_auto_else_ask_level, issued_by="host")
+            assert rt.tools.call(pid, "activate_skill", {
+                "skill_id": skill.name, "expected_package_sha256": skill.package_sha256,
+            }).ok
+            assert rt.tools.call(pid, "run_shell_command", {"argv": ["git", "status", "--short"]}).ok
+            steps.append(rt.uow.evidence.list_operations(pid=pid, name="tool.run_shell_command", limit=1)[0].operation_id)
+        assert ("coding_step", steps[0]) in history.refs(turn.id)
+        assert ("coding_step", steps[1]) not in history.refs(turn.id)
+        assert "exit  0" in bench.tool_detail(steps[0])
+        bench._feedback.clear()
+        assert "exit  0" in bench.tool_detail(steps[0])
+        assert bench.tool_detail(steps[1]) == "Tool result unavailable"
+        bench.new_session()
+        assert bench.tool_detail(steps[0]) == "Tool result unavailable"
+
+
 def test_detach_before_model_dispatch_preserves_call_budget(tmp_path, monkeypatch):
     from agent_libos.api.interactive_coding import can_retry_model
 

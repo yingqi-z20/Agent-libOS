@@ -56,6 +56,7 @@ from agent_libos.substrate import (
     SubprocessLimitExceeded,
     SubprocessLimits,
 )
+from agent_libos.tools.coding_feedback import coding_verification
 from agent_libos.utils.secure_host_files import (
     SecureDirectoryGuard,
     SecureFileDescriptor,
@@ -3154,7 +3155,8 @@ def test_failed_worktree_git_write_rebinds_partially_modified_file_label(
             context=runtime.data_flow.context_from_source_oids(writer, [source.oid]),
         )
 
-        state = runtime.git.status(integrator).state.token
+        with runtime.operations.scope(kind="tool_call", actor=integrator, pid=integrator, name="tool.run_shell_command"):
+            state = runtime.git.status(integrator).state.token
         with pytest.raises(GitError):
             runtime.git.integrate(integrator, "merge", state, ref="conflict")
 
@@ -3167,6 +3169,13 @@ def test_failed_worktree_git_write_rebinds_partially_modified_file_label(
         assert binding.labels.integrity == "untrusted"
         effect = runtime.store.list_external_effects(pid=integrator)[-1]
         assert effect.transaction_state == "unknown"
+        first, = coding_verification(runtime, integrator)
+        assert first["timing"] == "workspace_change_unknown"
+        with runtime.operations.scope(kind="tool_call", actor=integrator, pid=integrator, name="tool.run_shell_command"):
+            runtime.git.status(integrator)
+        first, fresh = coding_verification(runtime, integrator)
+        assert first["timing"] == "workspace_change_unknown"
+        assert fresh["timing"] != "workspace_change_unknown"
     finally:
         runtime.close()
 

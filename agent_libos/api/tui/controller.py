@@ -33,7 +33,7 @@ from .presentation import TuiPresentation, request_prompt
 from .tool_feedback import ToolFeedback
 from .turn_evidence import TurnEvidence
 from .turn_context import add_attachments, add_history, user_flow
-from .workspace import Attachment, Snapshot, capture_snapshot, resolve_mentions, search_files, turn_diff, workspace_diff
+from .workspace import Attachment, FileChoices, Snapshot, capture_snapshot, resolve_mentions, search_files, workspace_diff
 
 if TYPE_CHECKING:
     from agent_libos import Runtime
@@ -58,8 +58,10 @@ class Workbench:
         self._human = runtime.human
         self._manifests = runtime.authority_manifests
         self._profiles = runtime.llms
-        self._advance = runtime.run_until_idle
+        self._advance = partial(runtime.scheduler.run_until_idle, runtime.arun_process_once)
+        self._human_run = runtime.human_run_context
         self._scope = partial(coding_process_tree, runtime.uow.processes.list_child_processes)
+        self._ancestors = runtime.uow.processes.get_processes_with_ancestors
         self._runnable = runtime.scheduler.runnable_pids
         self._can_retry_model = partial(can_retry_model, runtime)
         self._retry_model = partial(retry_model, runtime)
@@ -83,9 +85,8 @@ class Workbench:
         self._guard = threading.RLock()
         self._page_cursors: dict[str, list[tuple[str, str] | None]] = {}
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tui-turn")
-        self._model_calls = InteractiveModelCalls()
         self._closing = False
-        self._scheduled: set[str] = set()
+        self._scheduled: dict[str, InteractiveModelCalls] = {}
         self._wake_requested: set[str] = set()
         self._baseline: dict[str, Snapshot | None] = {}
         self._volatile_inputs: dict[str, ProcessMessage] = {}
@@ -96,7 +97,8 @@ class Workbench:
         self._cards: dict[str, dict[str, Any]] = {}
         self._display_session: dict[str, str] = {}
         self._detail_releases: dict[str, str] = {}
-        self._feedback = ToolFeedback(runtime, history, self._snapshot_tool_display, turn_end=self._evidence.turn_end)
+        self._feedback = ToolFeedback(runtime, history, self._snapshot_tool_display,
+                                      turn_for=self._feedback_turn, turn_end=self._evidence.turn_end)
         resumable = self._reconcile()
         self._session = history.active_session() or history.new_session(runtime.config.llm.default_profile_id)
 
@@ -118,6 +120,13 @@ class Workbench:
         return bool(binding and binding[0] == turn.session_id and (
             binding[1] == turn.id or ("launch_turn", binding[1]) in self.history.refs(turn.id)
         ))
+
+    def _feedback_turn(self, pid: str, started_at: str) -> Turn | None:
+        root = next((p for p in self._ancestors([pid]) if p.parent_pid is None), None)
+        if root is None or not (binding := self._turn_binding(root.pid)):
+            return None
+        turn = self.history.turn_at(binding[0], root.pid, started_at)
+        return turn if turn and self._owns_turn(turn, root.pid) else None
 
     def _recoverable_bindings(self, turns: list[Turn]) -> dict[tuple[str, str], list[str]]:
         bindings: dict[tuple[str, str], list[str]] = {}
@@ -646,15 +655,16 @@ class Workbench:
             self._wake_requested.add(turn_id)
             return
         self._notes.pop(turn_id, None)
-        self._scheduled.add(turn_id)
+        self._scheduled[turn_id] = InteractiveModelCalls()
         try:
             self._worker.submit(self._drive, turn_id)
         except BaseException:
-            self._scheduled.discard(turn_id)
+            del self._scheduled[turn_id]
             raise
 
     def _drive(self, turn_id: str) -> None:
         try:
+            calls = self._scheduled[turn_id]
             turn = self.history.get_turn(turn_id)
             if turn is None or not turn.pid:
                 return
@@ -669,10 +679,11 @@ class Workbench:
                     self._notes[turn.id] = "Quantum budget reached"
                     break
                 process = self._processes.get(turn.pid)
-                with self._model_calls.attached(), interactive_coding(process, self.config.runtime.coding_image_id,
-                                        self.config.runtime.default_human, "tui", self._guard):
+                human = self.config.runtime.default_human
+                with (calls.attached(), self._human_run(human=human),
+                      interactive_coding(process, self.config.runtime.coding_image_id, human, "tui", self._guard)):
                     batch = self._advance(
-                        max_quanta=1, pids=self._scope(turn.pid), process_human_queue=False,
+                        max_quanta=1, pids=partial(self._scope, turn.pid),
                         cancel_inflight_on_budget_exhaustion=False,
                     )
                 if not batch:
@@ -686,7 +697,7 @@ class Workbench:
             self._notes[turn_id] = f"Run needs attention ({type(exc).__name__})"
         finally:
             with self._guard:
-                self._scheduled.discard(turn_id)
+                del self._scheduled[turn_id]
                 if turn_id in self._wake_requested:
                     self._wake_requested.discard(turn_id)
                     if self.history.get_turn(turn_id).status not in _FINISHED:
@@ -704,7 +715,8 @@ class Workbench:
             status = _AWAITING
         if self.operations.trusted:
             before = self._baseline.get(turn.id)
-            result = turn_diff(before, self._capture(before))
+            result = self._evidence.patch(turn, self._scope(turn.pid), before, self._capture(before),
+                                          through=dict(refs)["sealed_at"])
             self.history.save_patch(turn.id, result.text, result.flow)
         refs.extend(self._evidence.freeze(turn, self._scope(turn.pid), through=dict(refs)["sealed_at"]))
         self.history.seal_turn(turn.id, status, refs)
@@ -715,6 +727,8 @@ class Workbench:
             current = self._current_turn(self._session.id, expected_turn_id=expected_turn_id)
             if current and current.pid:
                 cancel_coding_tree(self._processes, current.pid, "Stopped from terminal workbench")
+                if calls := self._scheduled.get(current.id):
+                    calls.interrupt()
                 self._finish_turn(current)
 
     def retry(self) -> None:
@@ -727,9 +741,10 @@ class Workbench:
 
     def begin_close(self) -> None:
         """Stop new quanta and notify any cancellable model call before joining UI workers."""
-        self._model_calls.interrupt()
         with self._guard:
             self._closing = True
+            for calls in self._scheduled.values():
+                calls.interrupt()
 
     def close(self) -> None:
         self.begin_close()
@@ -756,11 +771,14 @@ class Workbench:
             raise
 
     def files(self, query: str) -> list[str]:
+        return self.file_choices(query)["paths"]
+
+    def file_choices(self, query: str) -> FileChoices:
         with self._guard:
             self._require_trust()
             result = self._find_files(self.operations.workspace_actor(renew=True), query)
-            # Bind the complete filename array; filenames may themselves contain newlines.
-            data = self._display(json.dumps(result.paths, ensure_ascii=False), result.flow)
+            choices = {"paths": result.paths, "truncated": result.truncated}
+            data = self._display(json.dumps(choices, ensure_ascii=False), result.flow)
             return json.loads(data)
 
     def diff(self, scope: str, turn_id: str | None = None) -> str:
@@ -782,7 +800,7 @@ class Workbench:
             if patch is None:
                 if turn.id in self._baseline:
                     before = self._baseline[turn.id]
-                    result = turn_diff(before, self._capture(before))
+                    result = self._evidence.patch(turn, self._scope(turn.pid), before, self._capture(before))
                     patch = (result.text, result.flow)
                 else:
                     return "Turn changes unavailable (baseline missing or content not retained)"
@@ -1071,7 +1089,7 @@ class Workbench:
                 result = self.operations.command_result(record)
                 dated.append((record.created_at, {
                     "id": record.id, "kind": "command", "title": result.status,
-                    "text": result.text or result.status,
+                    "text": result.text or result.status, "exit_code": result.exit_code,
                 }))
         cards.extend(self._pending_page_cards(last, turns))
         unique_cards = {card["id"]: card for card in cards}

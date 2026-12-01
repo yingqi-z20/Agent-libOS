@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from typing import Any
-import re
 
 from rich.text import Text
 from textual import events
@@ -321,9 +320,6 @@ class TurnFooter(Static):
         self.set_class(family in {"failed", "unknown"}, "-failed")
 
 
-_EXIT = re.compile(r"cwd: .*  exit: (-?\d+)")
-
-
 class CommandBlock(Vertical):
     """A direct `!` command: `$ argv` first, the tail of long output until expanded."""
 
@@ -357,15 +353,18 @@ class CommandBlock(Vertical):
         lines = terminal_text(self.item.get("text") or "").split("\n")
         command = lines[0] if lines and lines[0].startswith("$ ") else ""
         output = lines[1:] if command else []
-        exit_code = None
-        if output and (match := _EXIT.fullmatch(output[0])):
-            exit_code = int(match[1])
-        state = status if exit_code is None else ("succeeded" if exit_code == 0 else "failed")
+        exit_code = self.item.get("exit_code")
+        missing_code = exit_code is None and status == "completed"
+        state = "result_unavailable" if missing_code else status
+        if exit_code is not None:
+            state = "succeeded" if exit_code == 0 else "failed"
         head = Text()
         head.append_text(glyph_text(state))
         head.append(" " + (command or (("命令" if self.chinese else "Command"))))
         if exit_code not in (None, 0):
             head.append(f"  ·  exit {exit_code}", style="red")
+        elif missing_code:
+            head.append("  ·  " + ("退出码不可用" if self.chinese else "Exit code unavailable"), style="dim")
         elif not command or status_family(status) != "done":
             head.append("  ·  " + state_label(status, self.chinese), style="dim")
         self.head.update(head)

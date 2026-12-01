@@ -13237,6 +13237,26 @@ class SQLRuntimeStore:
             )
         return [self._row_to_event(row) for row in rows]
 
+    def list_file_mutation_events(
+        self, pids: Iterable[str], *, since: str, through: str, limit: int,
+    ) -> list[Event]:
+        """Return labeled events belonging to committed filesystem mutations in a turn."""
+        owners = list(dict.fromkeys(pids))
+        if not owners or limit <= 0:
+            return []
+        placeholders = ", ".join("?" for _ in owners)
+        rows = self._query(
+            "SELECT e.* FROM external_effects f JOIN events e ON e.event_id = f.event_id "
+            f"WHERE f.pid IN ({placeholders}) AND f.provider = 'filesystem' "
+            "AND f.operation IN ('write_text', 'delete_file') AND f.state_mutation = 1 "
+            "AND f.effect_state = 'finalized' AND f.transaction_state = 'committed' "
+            "AND e.source = f.pid AND e.type = 'external_write' "
+            "AND e.created_at >= ? AND e.created_at <= ? "
+            "ORDER BY e.created_at, e.event_id LIMIT ?",
+            [*owners, since, through, limit],
+        )
+        return [self._row_to_event(row) for row in rows]
+
     def get_event(self, event_id: str) -> Event | None:
         rows = self._query("SELECT * FROM events WHERE event_id = ?", (event_id,))
         return self._row_to_event(rows[0]) if rows else None
@@ -14264,6 +14284,20 @@ class SQLRuntimeStore:
         rows = self._query(
             f"SELECT * FROM ({limited}) AS limited_audit ORDER BY timestamp, record_id",
             [*params, selected_limit],
+        )
+        return [self._row_to_audit(row) for row in rows]
+
+    def list_message_wait_transitions(
+        self, pid: str, *, since: str, through: str, after: tuple[str, str] | None, limit: int,
+    ) -> list[AuditRecord]:
+        """Read mailbox waits and their wakes in order across an attachment gap."""
+        cursor = "AND (timestamp, record_id) > (?, ?)" if after is not None else ""
+        rows = self._query(
+            "SELECT * FROM audit_records WHERE target = ? AND timestamp >= ? AND timestamp <= ? "
+            "AND ((actor = ? AND action = 'process.message.wait') "
+            "OR (actor = 'process.message' AND action = 'process.message.wait_wake')) "
+            f"{cursor} ORDER BY timestamp, record_id LIMIT ?",
+            [f"process:{pid}", since, through, pid, *(after or ()), limit],
         )
         return [self._row_to_audit(row) for row in rows]
 

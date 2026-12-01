@@ -221,12 +221,14 @@ def test_direct_command_can_be_reviewed_once_and_replayed_after_restart(tmp_path
         pending = bench.snapshot()
         assert not pending["turns"]
         assert len(pending["requests"]) == 1
+        assert pending["items"][0]["exit_code"] is None
         assert all("command-result-approved" not in item["text"] for item in pending["items"])
         request = pending["requests"][0]
         assert "printf" in request["prompt"] + request["detail"]
         bench.respond(request["id"], "approve")
         done = bench.snapshot()
         assert any("command-result-approved" in i["text"] for i in done["items"])
+        assert done["items"][0]["exit_code"] == 0
         assert not done["requests"]
         assert not runtime.store.list_llm_calls()
     with _workbench(project, state) as (bench, runtime):
