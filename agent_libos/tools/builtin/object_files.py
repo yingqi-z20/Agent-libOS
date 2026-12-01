@@ -10,6 +10,7 @@ from agent_libos.models.exceptions import ValidationError
 from agent_libos.models import ObjectMetadata, ObjectType, Provenance
 from agent_libos.tools.base import SyncAgentTool, ToolContext, ToolErrorCode, ToolExecutionError, ToolPolicy
 from agent_libos.tools.builtin.filesystem import normalize_process_path_argument
+from agent_libos.tools.builtin.memory import MemoryObjectTypeArg
 from agent_libos.tools.observability import ensure_json_size, json_size_bytes
 from agent_libos.utils.ids import estimate_tokens
 
@@ -32,7 +33,7 @@ class CreateObjectFromFileArgs(BaseModel):
         description="Maximum bytes to import.",
     )
     allow_truncated: bool = Field(default=False, description="Whether to create the object if the file is truncated.")
-    object_type: str = Field(default=ObjectType.ARTIFACT.value, description="ObjectType for the created object.")
+    object_type: MemoryObjectTypeArg = Field(default=ObjectType.ARTIFACT, description="Object Memory category for the file.")
 
 
 class CreateObjectFromFileOutput(BaseModel):
@@ -140,7 +141,7 @@ class CreateObjectFromFileTool(SyncAgentTool[CreateObjectFromFileArgs]):
         parent_oids, durable_source_refs = runtime.data_flow.provenance_sources(flow)
         handle = runtime.memory.create_object(
             pid=ctx.pid,
-            object_type=ObjectType(args.object_type),
+            object_type=args.object_type,
             payload=payload,
             metadata=ObjectMetadata(
                 title=args.name,
@@ -169,7 +170,7 @@ class CreateObjectFromFileTool(SyncAgentTool[CreateObjectFromFileArgs]):
             oid=handle.oid,
             namespace=obj.namespace,
             name=obj.name,
-            type=args.object_type,
+            type=obj.type.value,
             source_path=result.path,
             bytes_read=result.bytes_read,
             truncated=bool(payload["truncated"]),

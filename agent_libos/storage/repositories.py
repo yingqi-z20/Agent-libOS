@@ -377,6 +377,7 @@ class TaskRunRepository(_RepositoryFacade):
             "update_task_run_command_result",
             "append_task_run_ledger_item",
             "get_task_run_ledger_item",
+            "list_task_run_replay_sources",
             "list_task_run_ledger",
             "insert_task_run_link",
             "list_task_run_links",
@@ -4097,8 +4098,10 @@ class EvidenceRepository(_RepositoryFacade):
         {
             "insert_event",
             "get_event",
+            "list_file_mutation_events",
             "insert_audit",
             "list_audit",
+            "list_message_wait_transitions",
             "get_audit",
             "insert_context_materialization_manifest",
             "get_context_materialization_manifest",
@@ -4185,19 +4188,23 @@ class EvidenceRepository(_RepositoryFacade):
         self,
         *,
         pid: str | None = None,
+        name: str | None = None,
         root_operation_id: str | None = None,
         roots_only: bool = False,
         state: str | None = None,
+        started_through: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
     ) -> list[OperationRecord]:
         return self._operation_backend.list_operations(
             pid=pid,
+            name=name,
             root_operation_id=root_operation_id,
             roots_only=roots_only,
             state=state,
             limit=limit,
             cursor=cursor,
+            **({"started_through": started_through} if started_through is not None else {}),
         )
 
     def update_operation(

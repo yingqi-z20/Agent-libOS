@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from contextlib import nullcontext
+
+from agent_libos.llm.interactive import conversation_for
 from pydantic import BaseModel, Field
 
 from agent_libos.config import DEFAULT_CONFIG
@@ -321,18 +324,20 @@ class ReceiveProcessMessagesTool(SyncAgentTool[ReceiveProcessMessagesArgs]):
                 code=ToolErrorCode.VALIDATION_ERROR,
                 details={"kind": args.kind, "allowed": [kind.value for kind in ProcessMessageKind]},
             ) from exc
-        messages, matching_count = runtime.messages.receive_page(
-            ctx.pid,
-            block=args.block,
-            include_acked=args.include_acked,
-            kind=kind,
-            sender=args.sender,
-            channel=args.channel,
-            correlation_id=args.correlation_id,
-            reply_to=args.reply_to,
-            message_ids=args.message_ids,
-            limit=args.limit,
-        )
+        active = conversation_for(ctx.pid)
+        with active.boundary if active else nullcontext():
+            messages, matching_count = runtime.messages.receive_page(
+                ctx.pid,
+                block=args.block,
+                include_acked=args.include_acked,
+                kind=kind,
+                sender=args.sender,
+                channel=args.channel,
+                correlation_id=args.correlation_id,
+                reply_to=args.reply_to,
+                message_ids=args.message_ids,
+                limit=args.limit,
+            )
         return _bounded_message_result(
             runtime,
             ctx,

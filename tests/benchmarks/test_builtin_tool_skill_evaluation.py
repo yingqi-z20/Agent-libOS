@@ -51,7 +51,7 @@ def test_real_llm_routing_catalog_covers_every_builtin_skill() -> None:
         for scenario in REAL_LLM_ROUTING_CATALOG
     }
 
-    assert len(REAL_LLM_ROUTING_CATALOG) == len(BUILTIN_SKILL_IDS) == 26
+    assert len(REAL_LLM_ROUTING_CATALOG) == len(BUILTIN_SKILL_IDS) == 27
     assert actual == expected
     assert len(
         {scenario.scenario_id for scenario in REAL_LLM_ROUTING_CATALOG}

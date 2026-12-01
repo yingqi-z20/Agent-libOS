@@ -45,7 +45,7 @@ class ProcessControlPort(Protocol):
     ) -> ObjectHandle | None:
         ...
 
-    def pause_for_host_resume(self, pid: str, reason: str) -> None:
+    def pause_for_host_resume(self, pid: str, reason: str, *, correlation_id: str | None = None) -> None:
         ...
 
 

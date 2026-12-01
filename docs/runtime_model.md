@@ -503,7 +503,7 @@ The current built-in image contracts are:
 | Image | Intended work | Initial model projection | Declared requirements |
 | --- | --- | --- | --- |
 | `base-agent:v0` | General runtime work and coordination | 5 Skill lifecycle/bootstrap schemas | configured Human write |
-| `coding-agent:v0` | Repository inspection, editing, Git, and verification | 5 Skill lifecycle/bootstrap schemas | configured Human write and workspace read |
+| `coding-agent:v1` | Repository inspection, editing, Git, and verification | 5 Skill lifecycle/bootstrap schemas | configured Human write and workspace read |
 | `maintenance-agent:v0` | Durable repository maintenance with a fixed reproduce/edit/test/Git/checkpoint/delivery contract | 13 narrow direct schemas | configured Human write and workspace read |
 | `research-agent:v0` | Source-backed evidence collection and synthesis across local and Host-registered integrations | 32 narrow direct schemas | configured Human write and workspace read |
 | `analysis-agent:v0` | Reproducible data analysis with explicit quality and verification gates | 25 narrow direct schemas | configured Human write and workspace read |
@@ -511,6 +511,15 @@ The current built-in image contracts are:
 | `review-agent:v0` | Evidence-first review; read-only unless repair is explicitly requested | 5 Skill lifecycle/bootstrap schemas | configured Human write and workspace read |
 | `toolmaker-agent:v0` | Import-free Deno/TypeScript JIT proposal, validation, and registration | 5 Skill lifecycle/bootstrap schemas | configured Human write |
 | `context-compressor:v0` | Structured context compaction | `process_exit` only | none |
+
+Fresh default stores also register the workspace-capable `coding-agent:v0`
+for callers that explicitly select it. An upgraded store keeps its existing
+built-in v0 definition. Select v1 for the current workspace tools on both.
+An existing custom coding image ID also retains its registered manifest.
+Interactive workspace instructions, automatic project guidance and the exit
+review's command evidence follow the tools bound to the process. To enable
+these features on an upgraded store, select the default v1 image or configure
+a new coding image ID for new processes.
 
 “Initial model projection” is not the complete static/callable table size. In
 particular, review's read-only posture is a prompt and launch-authority contract,
@@ -1104,8 +1113,12 @@ Host-managed incremental runners may set
 `cancel_inflight_on_budget_exhaustion=False` when `max_quanta` is only a
 completed-batch boundary. That setting still prevents admission of another
 ordinary quantum, but waits for an already admitted provider/tool quantum to
-finish. The GUI background controller uses this mode for its one-quantum
-batches so a slow real LLM response is not mistaken for budget cancellation.
+finish. The interactive coding CLI supplies a dynamic scope containing the
+selected root and its current descendants. When an admitted syscall waits for
+a specific child, that child can use additional dependency quanta until the
+wait resolves. Each dependency quantum checks the current scope and records
+its reservation. The GUI background controller also uses one-quantum batches
+to let a slow model call complete.
 The public default remains `True`; bounded callers therefore keep the normal
 drain-window cancellation behavior unless they opt into this host lifecycle
 contract.

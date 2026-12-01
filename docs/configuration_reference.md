@@ -69,7 +69,7 @@ PY
 | `runtime.store_dsn` | `str \| None` | `null` | — |
 | `runtime.workspace_namespace` | `str` | `"workspace"` | — |
 | `runtime.default_image_id` | `str` | `"base-agent:v0"` | — |
-| `runtime.coding_image_id` | `str` | `"coding-agent:v0"` | — |
+| `runtime.coding_image_id` | `str` | `"coding-agent:v1"` | — |
 | `runtime.default_human` | `str` | `"owner"` | — |
 | `runtime.terminal_channel` | `str` | `"terminal"` | — |
 | `runtime.run_until_idle_max_quanta` | `int \| None` | `null` | quanta |
@@ -121,6 +121,10 @@ PY
 | `gui.snapshot_string_max_chars` | `int` | `8192` | characters |
 | `gui.sse_payload_max_bytes` | `int` | `262144` | bytes |
 | `gui.agent_rating_comment_max_chars` | `int` | `2000` | characters |
+| `gui.tui_poll_interval_s` | `StrictFloat` | `0.65` | seconds |
+| `gui.tui_history_page_size` | `StrictInt` | `8` | — |
+| `gui.tui_input_history_limit` | `StrictInt` | `50` | — |
+| `gui.tui_theme` | `str` | `"textual-dark"` | — |
 
 ## `capability`
 
@@ -328,6 +332,15 @@ PY
 | `tools.human_response_payload_max_bytes` | `int` | `131072` | bytes |
 | `tools.human_response_max_depth` | `int` | `32` | — |
 | `tools.human_response_max_nodes` | `int` | `4096` | — |
+| `tools.coding_search_page_size` | `int` | `50` | — |
+| `tools.coding_search_scan_bytes` | `int` | `8388608` | bytes |
+| `tools.coding_search_timeout_s` | `float` | `10.0` | seconds |
+| `tools.coding_search_pattern_max_chars` | `int` | `512` | characters |
+| `tools.coding_ignore_rule_max_chars` | `int` | `4096` | characters |
+| `tools.coding_ignore_max_chars` | `int` | `65536` | characters |
+| `tools.coding_ignore_max_rules` | `int` | `1024` | — |
+| `tools.coding_line_preview_chars` | `int` | `2000` | characters |
+| `tools.coding_read_lines` | `int` | `100` | — |
 
 ## `shell`
 

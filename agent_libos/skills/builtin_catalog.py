@@ -21,7 +21,7 @@ BUILTIN_SKILL_MAX_FILE_BYTES = 24 * 1_024
 BUILTIN_SKILL_MAX_INSTRUCTION_BYTES = 16 * 1_024
 BUILTIN_SKILL_MAX_TOOLS = 9
 BUILTIN_SKILL_MAX_TOOL_NAME_CHARS = 128
-BUILTIN_SKILL_TOOL_COUNT = 101
+BUILTIN_SKILL_TOOL_COUNT = 105
 
 BUILTIN_SKILL_IDS = (
     "agent-libos-skill-navigation",
@@ -30,6 +30,7 @@ BUILTIN_SKILL_IDS = (
     "agent-libos-human-collaboration",
     "agent-libos-runtime-session",
     "agent-libos-workspace-navigation",
+    "agent-libos-coding-workspace",
     "agent-libos-workspace-editing",
     "agent-libos-command-execution",
     "agent-libos-test-log-analysis",

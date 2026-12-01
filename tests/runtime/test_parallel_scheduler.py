@@ -241,11 +241,14 @@ class TestParallelScheduler:
         finally:
             runtime.close()
 
-    def test_waiting_parent_does_not_starve_child_when_worker_pool_is_full(self) -> None:
+    @pytest.mark.parametrize("scoped", [False, True])
+    def test_waiting_parent_does_not_starve_child_when_worker_pool_is_full(self, scoped) -> None:
         runtime = Runtime.open("local", config=_parallel_config(max_workers=1))
         try:
             parent = runtime.process.spawn(image="base-agent:v0", goal="parent")
             state: dict[str, str] = {}
+            unrelated = runtime.process.spawn(goal="outside the selected tree") if scoped else None
+            scope = (lambda: [parent, *(p.pid for p in runtime.uow.processes.list_child_processes(parent))]) if scoped else None
 
             async def quantum(pid: str) -> dict[str, str]:
                 if pid == parent:
@@ -266,10 +269,18 @@ class TestParallelScheduler:
                     while runtime.process.get(child).status not in runtime.process.TERMINAL_STATUSES:
                         await asyncio.sleep(runtime.scheduler.poll_interval_s)
                     return {"pid": pid, "done": "parent"}
+                assert pid != unrelated
+                if scoped and "started" not in state:
+                    state["started"] = pid
+                    return {"pid": pid}
                 runtime.process.exit(pid)
                 return {"pid": pid, "done": "child"}
 
-            results = asyncio.run(runtime.scheduler.arun_until_idle(quantum, max_quanta=1))
+            results = asyncio.run(asyncio.wait_for(runtime.scheduler.arun_until_idle(
+                quantum, max_quanta=1, pids=scope, cancel_inflight_on_budget_exhaustion=not scoped,
+            ), timeout=5))
+            if scoped:
+                assert runtime.process.get(unrelated).status == ProcessStatus.RUNNABLE
 
             assert {item["done"] for item in results if isinstance(item, dict) and "done" in item} == {
                 "parent",

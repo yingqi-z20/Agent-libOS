@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,3 +36,13 @@ class HumanRequest:
             or self.revision < 0
         ):
             raise ValueError("human request revision must be a non-negative integer")
+
+
+def is_committed_output(request: HumanRequest) -> bool:
+    return (
+        request.payload.get("type") == "output"
+        and request.status == HumanRequestStatus.DELIVERED
+        and isinstance(request.decision, Mapping)
+        and request.decision.get("delivery_committed") is True
+        and request.decision.get("delivered") is True
+    )

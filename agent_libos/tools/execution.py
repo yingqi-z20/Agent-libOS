@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import math
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -172,6 +173,7 @@ class ToolExecutionService:
         self._sandbox = sandbox
         self._config = config
         self._jit_session_factory = jit_session_factory
+        self.coding_result_listener: Callable[..., None] | None = None
         self._tool_context_host = tool_context_host
         self._workspace_root = Path(workspace_root).resolve()
         self._registry_lifecycle_lock = registry_lifecycle_lock
@@ -263,7 +265,13 @@ class ToolExecutionService:
             self._record_result(operation.operation_id, selected_name, result)
             outcome = self._outcome(operation, result)
             self._operations.finish(outcome, operation_id=operation.operation_id)
-            return result
+        if self.coding_result_listener and selected_name in {"edit_text_file", "run_shell_command"}:
+            try:
+                with self._operations.detached():
+                    self.coding_result_listener(pid, operation.operation_id, selected_name, result, outcome)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Coding tool display unavailable (%s)", type(exc).__name__)
+        return result
 
     async def execute(
         self,

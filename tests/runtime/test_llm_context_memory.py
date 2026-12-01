@@ -48,6 +48,7 @@ from tests.support.deno import COUNT_CHARS_SOURCE
 from tests.support.fakes import RecordingActionClient
 from tests.support.runtime import close_runtime
 from tests.support.skills import write_skill_package
+from agent_libos.substrate import LocalResourceProviderSubstrate
 from agent_libos.tools.base import ToolContext
 from agent_libos.tools.builtin import context as context_tool_module
 from agent_libos.tools.builtin.context import (
@@ -2325,6 +2326,172 @@ class TestLLMContextMemory:
             repairs = [record for record in runtime.audit.trace() if record.action == 'llm.action_repair_requested']
             assert len(repairs) == 1
             assert 'missing_tool' in repairs[0].decision['error']
+        finally:
+            runtime.close()
+
+    def test_batch_observing_new_project_guidance_waits_for_a_fresh_model_call(self, tmp_path: Path) -> None:
+        config = replace(DEFAULT_CONFIG, llm=replace(DEFAULT_CONFIG.llm, parallel_tool_calls=True))
+        runtime = Runtime.open(':memory:', config=config, substrate=LocalResourceProviderSubstrate(tmp_path))
+        try:
+            (tmp_path / 'pkg').mkdir()
+            (tmp_path / 'pkg/AGENTS.md').write_text('Use the scoped build target.', encoding='utf-8')
+            (tmp_path / 'pkg/input.txt').write_text('input', encoding='utf-8')
+            write = {'action': 'write_text_file', 'path': 'pkg/output.txt', 'content': 'output',
+                     'expected_content_sha256': 'missing'}
+            client = MultiToolActionClient([
+                [{'action': 'read_file_lines', 'path': 'pkg/input.txt'}, write],
+                [write],
+            ])
+            runtime.llm.client = client
+            pid = runtime.process.spawn(image=config.runtime.coding_image_id, goal='Read then write')
+            runtime.filesystem.grant_workspace(pid, ['read', 'write'], issued_by='host')
+            for skill in ('agent-libos-coding-workspace', 'agent-libos-workspace-editing'):
+                runtime.skills.activate_skill(pid, skill, actor=pid)
+
+            result = runtime.run_process_once(pid)
+            assert result['stop_reason'] == 'project_guidance_changed'
+            assert result['executed_count'] == 1
+            assert not (tmp_path / 'pkg/output.txt').exists()
+            assert 'Use the scoped build target.' not in client.user_prompts[0]
+            assert runtime.run_process_once(pid)['ok']
+            assert 'Use the scoped build target.' in client.user_prompts[1]
+            assert (tmp_path / 'pkg/output.txt').read_text() == 'output'
+        finally:
+            runtime.close()
+
+    def test_scoped_write_waits_for_a_delivered_excerpt_under_a_small_budget(self, tmp_path: Path) -> None:
+        runtime = Runtime.open(':memory:', config=SYSTEM_DEFAULT_CONFIG, substrate=LocalResourceProviderSubstrate(tmp_path))
+        try:
+            (tmp_path / 'pkg').mkdir()
+            (tmp_path / 'pkg/AGENTS.md').write_text('Run the scoped check.\n' * 512, encoding='utf-8')
+            write = {'action': 'write_text_file', 'path': 'pkg/output.txt', 'content': 'output',
+                     'expected_content_sha256': 'missing'}
+            runtime.llm.client = client = MultiToolActionClient([[write], [write]])
+            pid = runtime.process.spawn(image=runtime.config.runtime.coding_image_id, goal='Write the output',
+                                        resource_budget=ResourceBudget(max_context_materialization_tokens=400))
+            runtime.filesystem.grant_workspace(pid, ['read', 'write'], issued_by='host')
+            runtime.skills.activate_skill(pid, 'agent-libos-workspace-editing', actor=pid)
+            runtime.run_process_once(pid)
+            assert not (tmp_path / 'pkg/output.txt').exists()
+            assert 'Run the scoped check.' not in client.user_prompts[0]
+
+            runtime.run_process_once(pid)
+            assert 'Run the scoped check.' in client.user_prompts[1]
+            assert client.user_prompts[1].count('Run the scoped check.') < 512
+            assert (tmp_path / 'pkg/output.txt').read_text() == 'output'
+        finally:
+            runtime.close()
+
+    def test_minimal_scoped_excerpt_reports_insufficient_context_and_recovers(self, tmp_path):
+        runtime = Runtime.open(':memory:', config=SYSTEM_DEFAULT_CONFIG, substrate=LocalResourceProviderSubstrate(tmp_path))
+        try:
+            (tmp_path / "pkg").mkdir()
+            (tmp_path / "pkg/AGENTS.md").write_text("Review the scoped instructions.\n" * 80)
+            pid = runtime.process.spawn(image=runtime.config.runtime.coding_image_id, goal="Write a file",
+                                        resource_budget=ResourceBudget(max_context_materialization_tokens=100))
+            runtime.filesystem.grant_workspace(pid, ["read", "write"], issued_by="host")
+            runtime.skills.activate_skill(pid, "agent-libos-workspace-editing", actor=pid)
+            args = {"path": "pkg/out", "content": "done", "expected_content_sha256": "missing"}
+            assert not runtime.tools.call(pid, "write_text_file", args).ok
+            runtime.llm.client = client = RecordingActionClient([{"action": "discover_skills", "query": "coding"}] * 2)
+            assert runtime.run_process_once(pid)["ok"]
+            assert "Review the scoped instructions." not in client.user_prompts[0]
+            denied = runtime.tools.call(pid, "write_text_file", args)
+            assert not denied.ok and "ProjectGuidanceContextTooSmall" in denied.error
+            assert not (tmp_path / "pkg/out").exists()
+            process = runtime.process.get(pid)
+            process.resource_budget = replace(process.resource_budget, max_context_materialization_tokens=400)
+            runtime.store.update_process(process)
+            assert runtime.run_process_once(pid)["ok"]
+            assert "Review the scoped instructions." in client.user_prompts[1]
+            assert runtime.tools.call(pid, "write_text_file", args).ok
+        finally:
+            runtime.close()
+
+    @pytest.mark.parametrize("layout", ["legacy_v1", "cache_optimized_v2"])
+    def test_context_log_uses_the_selected_scoped_excerpt(self, tmp_path, monkeypatch, layout):
+        config = replace(DEFAULT_CONFIG, llm=replace(DEFAULT_CONFIG.llm, prompt_layout=layout))
+        runtime = Runtime.open(":memory:", config=config, substrate=LocalResourceProviderSubstrate(tmp_path))
+        try:
+            (tmp_path / "pkg").mkdir()
+            text = "Review this scoped guide.\n" * 256
+            (tmp_path / "pkg/AGENTS.md").write_text(text)
+            pid = runtime.process.spawn(image=config.runtime.coding_image_id, goal="Read the scoped guide")
+            runtime.filesystem.grant_workspace(pid, ["read"], issued_by="host")
+            assert runtime.coding_guidance.target(pid, "pkg/out", cwd=".")
+            oid, = runtime.coding_guidance.pending_review(pid)
+            runtime.llm.client = client = RecordingActionClient([{"action": "discover_skills", "query": "coding"}])
+            # Constrain the source selection while leaving room for the append-only context log.
+            monkeypatch.setattr(runtime.llm, "_materialization_budget_tokens", lambda *args, **kwargs: 400)
+            assert runtime.run_process_once(pid)["ok"]
+            manifest, = runtime.store.list_context_materialization_manifests(pid=pid)
+            entry, = (item for item in manifest.objects if item["oid"] == oid)
+            assert entry["transform"] == "project_guidance_excerpt" and entry["tokens"] <= 400
+            assert 0 < entry["excerpt_chars"] < len(text)
+            excerpt = text[:entry["excerpt_chars"]]
+            assert client.user_prompts[0].count("Review this scoped guide.") == excerpt.count("Review this scoped guide.")
+            assert not runtime.coding_guidance.pending_review(pid)
+        finally:
+            runtime.close()
+
+    @pytest.mark.parametrize(("approve", "retain", "changed"), [
+        (True, True, False), (True, True, True), (True, False, False), (False, True, False),
+    ], ids=["approved-reopen", "changed-reopen", "approved-volatile", "rejected"])
+    def test_scoped_guidance_delivery_after_conditional_release(self, tmp_path, approve, retain, changed):
+        workspace = tmp_path / "repo"
+        workspace.mkdir()
+        db = tmp_path / "runtime.sqlite"
+        substrate = LocalResourceProviderSubstrate(workspace)
+        config = replace(SYSTEM_DEFAULT_CONFIG, llm=replace(SYSTEM_DEFAULT_CONFIG.llm, persist_full_io=retain))
+        runtime = Runtime.open(db, config=config, substrate=substrate)
+        try:
+            (workspace / "pkg").mkdir()
+            guide = "Use the scoped check."
+            (workspace / "pkg/AGENTS.md").write_text(guide)
+            pid = runtime.process.spawn(image=runtime.config.runtime.coding_image_id, goal="Review the project")
+            runtime.filesystem.grant_workspace(pid, ["read", "write"], issued_by="host")
+            runtime.skills.activate_skill(pid, "agent-libos-workspace-editing", actor=pid)
+            assert runtime.coding_guidance.target(pid, "pkg/out", cwd=".")
+            pending = runtime.coding_guidance.pending_review(pid)
+            assert len(pending) == 1
+            secret = runtime.memory.create_object(pid, ObjectType.EVIDENCE, {"item": "conditional input"},
+                                                  metadata=ObjectMetadata(sensitivity="secret"))
+            runtime.process.add_handle_to_process_view(pid, secret)
+            runtime.data_flow.register_sink_trust(
+                SinkTrustRule(pattern="llm:default", trust_level=SinkTrustLevel.CONDITIONAL, max_sensitivity="secret",
+                              identity_sha256=runtime.llms.profile_identity_sha256("default")),
+                actor="test.host", require_capability=False,
+            )
+            runtime.llm.client = client = RecordingActionClient([{"action": "discover_skills", "query": "coding"}])
+            waiting = runtime.run_process_once(pid)
+            assert waiting["waiting_human"] and client.user_prompts == []
+            assert runtime.coding_guidance.pending_review(pid) == pending
+            if approve:
+                runtime.human.drain_terminal_queue(auto_approve=True)
+                if retain:
+                    runtime.close()
+                    if changed:
+                        (workspace / "pkg/AGENTS.md").write_text("A different scoped check.")
+                    runtime = Runtime.open(db, config=config, substrate=substrate)
+                    runtime.llm.client = client
+            else:
+                runtime.human.reject(waiting["request_id"], {"approved": False})
+            result = runtime.run_process_once(pid)
+            if approve:
+                assert result["resumed_after_human"] and guide in client.user_prompts[0]
+                assert not runtime.coding_guidance.pending_review(pid)
+                written = runtime.tools.call(pid, "write_text_file", {
+                    "path": "pkg/out", "content": "done", "expected_content_sha256": "missing",
+                })
+                if changed:
+                    assert not written.ok and "ReviewNewProjectGuidanceBeforeWriting" in written.error
+                    assert not (workspace / "pkg/out").exists()
+                else:
+                    assert written.ok, written.error
+            else:
+                assert result["llm_release_rejected"] and client.user_prompts == []
+                assert runtime.coding_guidance.pending_review(pid) == pending
+            assert bool(runtime.store.list_audit(actor=pid, action="primitive.llm.complete")) == approve
         finally:
             runtime.close()
 

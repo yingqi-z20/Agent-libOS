@@ -79,6 +79,52 @@ def _dsn_with_search_path(dsn: str, schema: str) -> str:
 
 @pytest.mark.postgres
 class TestPostgresStore:
+    def test_terminal_history_identity_reports_insufficient_catalog_access(self, monkeypatch) -> None:
+        from psycopg.errors import InsufficientPrivilege
+
+        def deny(*_args):
+            raise InsufficientPrivilege("catalog access denied")
+
+        # Exercise the diagnostic without changing cluster-wide function grants.
+        with _postgres_schema_dsn() as dsn, contextlib.closing(PostgresStore(dsn)) as store:
+            monkeypatch.setattr(store, "transaction", deny)
+            with pytest.raises(ValidationError, match="Cannot verify PostgreSQL terminal history identity"):
+                store.terminal_history_identity()
+
+    def test_terminal_history_tracks_connected_database_and_schema_across_dsn_changes(self, tmp_path, monkeypatch) -> None:
+        from agent_libos.api.tui.controller import Workbench
+        from agent_libos.api.tui.history import History
+        from agent_libos.models import ProcessStatus
+        from agent_libos.substrate import LocalResourceProviderSubstrate
+
+        project = tmp_path / "project"
+        project.mkdir()
+        state = tmp_path / "ui"
+        monkeypatch.setattr(Workbench, "_schedule", lambda _bench, _key: None)
+        with _postgres_schema_dsn() as first, _postgres_schema_dsn() as second:
+            alias = first.replace("postgresql://", "postgres://", 1)
+            alias += "&application_name=terminal-reconnect"
+            for dsn in (first, alias, second):
+                runtime = Runtime.open(dsn, substrate=LocalResourceProviderSubstrate(project))
+                try:
+                    with contextlib.closing(History(project, dsn, runtime=runtime, state_dir=state)) as history:
+                        if dsn == first:
+                            with contextlib.closing(Workbench(runtime, history)) as workbench:
+                                workbench.set_trust(True)
+                                turn = history.get_turn(workbench.submit("Resume this project"))
+                            session = history.active_session()
+                            path = history.path
+                        elif dsn == alias:
+                            with contextlib.closing(Workbench(runtime, history)):
+                                assert history.trusted and history.active_session() == session
+                                assert history.path == path
+                                assert runtime.process.get(turn.pid).status == ProcessStatus.RUNNABLE
+                        else:
+                            assert not history.trusted and history.active_session() is None
+                            assert history.path != path
+                finally:
+                    runtime.close()
+
     def test_runtime_advisory_lease_rejects_competing_writer_and_reopens(self) -> None:
         with _postgres_schema_dsn() as dsn:
             first = PostgresStore(dsn)

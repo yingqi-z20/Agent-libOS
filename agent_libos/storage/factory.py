@@ -17,6 +17,7 @@ POSTGRES_SCHEMES = {"postgres", "postgresql"}
 SQLITE_SCHEME = "sqlite"
 USER_STORE_TARGET = "user"
 USER_STORE_DIRECTORY = (".agent-libos", "runtime")
+TUI_STORE_DIRECTORY = (".agent-libos", "tui")
 USER_STORE_FILENAME = "agent-libos.sqlite"
 _LIBPQ_DSN_FIELD = re.compile(
     r"(?:^|\s)(?:dbname|host|hostaddr|options|password|port|service|sslmode|target_session_attrs|user)\s*=",
@@ -233,7 +234,7 @@ def validate_store_target_workspace_isolation(
     )
     for path in paths:
         if path is not None:
-            _validate_sqlite_workspace_isolation(path, workspace_root=workspace_root)
+            validate_host_file_workspace_isolation(path, workspace_root=workspace_root)
     return resolved
 
 
@@ -254,16 +255,17 @@ def validate_runtime_store_workspace_isolation(
         if selected_path in {None, ":memory:"}:
             continue
         path = Path(str(selected_path))
-        _validate_sqlite_workspace_isolation(
+        validate_host_file_workspace_isolation(
             path,
             workspace_root=workspace_root,
         )
 
 
-def _validate_sqlite_workspace_isolation(
+def validate_host_file_workspace_isolation(
     path: Path,
     *,
     workspace_root: str | Path,
+    description: str = "persistent SQLite runtime store",
 ) -> None:
     """Compare ancestor identities so aliases cannot defeat containment."""
 
@@ -272,18 +274,18 @@ def _validate_sqlite_workspace_isolation(
         workspace_stat = os.stat(workspace)
     except (OSError, RuntimeError, ValueError) as exc:
         raise ValidationError(
-            "cannot verify local workspace identity for runtime-store isolation"
+            f"cannot verify local workspace identity for {description} isolation"
         ) from exc
     if not stat.S_ISDIR(workspace_stat.st_mode):
         raise ValidationError(
-            "cannot verify local workspace identity for runtime-store isolation"
+            f"cannot verify local workspace identity for {description} isolation"
         )
 
     try:
         current = _absolute_sqlite_target(path)
     except (OSError, RuntimeError, ValueError) as exc:
         raise ValidationError(
-            "cannot verify persistent SQLite runtime-store isolation"
+            f"cannot verify {description} isolation"
         ) from exc
 
     while True:
@@ -293,13 +295,13 @@ def _validate_sqlite_workspace_isolation(
             parent = current.parent
             if parent == current:
                 raise ValidationError(
-                    "cannot verify persistent SQLite runtime-store isolation"
+                    f"cannot verify {description} isolation"
                 )
             current = parent
             continue
         except (NotADirectoryError, OSError, ValueError) as exc:
             raise ValidationError(
-                "cannot verify persistent SQLite runtime-store isolation"
+                f"cannot verify {description} isolation"
             ) from exc
         break
 
@@ -307,7 +309,7 @@ def _validate_sqlite_workspace_isolation(
     while True:
         if (current_stat.st_dev, current_stat.st_ino) == workspace_identity:
             raise ValidationError(
-                "persistent SQLite runtime store must be outside the local workspace"
+                f"{description} must be outside the local workspace"
             )
         parent = current.parent
         if parent == current:
@@ -317,7 +319,7 @@ def _validate_sqlite_workspace_isolation(
             current_stat = os.stat(current)
         except (OSError, ValueError) as exc:
             raise ValidationError(
-                "cannot verify persistent SQLite runtime-store isolation"
+                f"cannot verify {description} isolation"
             ) from exc
 
 
@@ -360,10 +362,16 @@ def _user_store_path(home: Path | None = None) -> Path:
     )
 
 
+def ensure_private_tui_directory(home: Path) -> None:
+    """Create or tighten the Host-owned directories for the terminal store."""
+    _ensure_secure_user_store_directory(home, create_missing=True, components=TUI_STORE_DIRECTORY)
+
+
 def _ensure_secure_user_store_directory(
     home: Path | None,
     *,
     create_missing: bool,
+    components: tuple[str, ...] = USER_STORE_DIRECTORY,
 ) -> None:
     if home is None:
         raise ValidationError("cannot establish secure user runtime-store directory")
@@ -380,11 +388,13 @@ def _ensure_secure_user_store_directory(
         _ensure_secure_posix_user_store_directory(
             home,
             create_missing=create_missing,
+            components=components,
         )
         return
     _ensure_secure_portable_user_store_directory(
         home,
         create_missing=create_missing,
+        components=components,
     )
 
 
@@ -392,6 +402,7 @@ def _ensure_secure_posix_user_store_directory(
     home: Path,
     *,
     create_missing: bool,
+    components: tuple[str, ...],
 ) -> None:
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0)
     try:
@@ -399,7 +410,7 @@ def _ensure_secure_posix_user_store_directory(
     except OSError as exc:
         raise ValidationError("cannot establish secure user runtime-store directory") from exc
     try:
-        for component in USER_STORE_DIRECTORY:
+        for component in components:
             if create_missing:
                 try:
                     os.mkdir(component, 0o700, dir_fd=parent_fd)
@@ -452,9 +463,10 @@ def _ensure_secure_portable_user_store_directory(
     home: Path,
     *,
     create_missing: bool,
+    components: tuple[str, ...],
 ) -> None:
     current = home
-    for component in USER_STORE_DIRECTORY:
+    for component in components:
         current = current / component
         try:
             metadata = os.lstat(current)

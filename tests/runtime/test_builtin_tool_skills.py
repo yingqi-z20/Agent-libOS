@@ -284,6 +284,10 @@ read_directory|path|path,entries,count,truncated|010
 read_memory_object|name|oid,namespace,name,type,version,json_pointer,payload_type,shape,serialized_bytes,sha256,representation,page_offset_bytes,page_bytes,truncated,omitted_bytes|010
 read_process_messages||messages,acked_message_ids|100
 receive_process_messages||messages,acked_message_ids|100
+glob_files|pattern|matches,cursor,incomplete,reasons|010
+grep_files|pattern|matches,cursor,incomplete,reasons|010
+read_file_lines|path|path,content_sha256,lines,next_line|010
+edit_text_file|path,expected_content_sha256,old_text,new_text|path,content_sha256,start_line,diff,diff_truncated|100
 read_text_file|path|path,content,encoding,bytes_read,truncated,content_sha256|010
 register_jit_tool|candidate_id|tool_id,name,scope|100
 signal_child_process|child_pid,signal|child_pid,signal,status,state_generation|100
@@ -315,7 +319,7 @@ list_mcp_servers||servers,has_more|010
 list_mcp_resources|server_id|server_id,kind,items,has_more|100
 list_mcp_tools|server_id|server_id,transport,tools,refreshed,response_bytes|100
 read_mcp_resource|server_id,resource_id|server_id,resource_id,result|100
-run_shell_command|argv|argv,returncode,stdout,stderr,stdout_truncated,stderr_truncated|100
+run_shell_command|argv|argv,cwd,returncode,stdout,stderr,stdout_truncated,stderr_truncated|100
 revoke_capability|cap_id|capability|100
 restore_checkpoint|checkpoint_id|checkpoint_id,publication_id,pid,status,main_state_committed,reconciliation_pending,post_commit_failures,restored_pids,previous_pids,cancelled_human_requests,superseded_messages,superseded_object_tasks,external_effects_since_checkpoint|100
 send_process_message|recipient_pid|message_id,recipient_pid,kind,channel,subject|100
@@ -387,6 +391,10 @@ read_directory|count,entries,path,truncated
 read_memory_object|json_pointer,name,namespace,next_cursor,oid,omitted_bytes,page_bytes,page_offset_bytes,payload,payload_type,preview,preview_encoding,representation,serialized_bytes,sha256,shape,truncated,type,version
 read_process_messages|acked_message_ids,continuation,has_more,messages,omitted_count,ready
 receive_process_messages|acked_message_ids,continuation,has_more,messages,omitted_count,ready
+glob_files|matches,cursor,incomplete,reasons
+grep_files|matches,cursor,incomplete,reasons
+read_file_lines|path,content_sha256,lines,next_line
+edit_text_file|path,content_sha256,start_line,diff,diff_truncated
 read_text_file|bytes_read,content,content_sha256,encoding,path,truncated
 register_jit_tool|name,scope,tool_id
 signal_child_process|child_pid,outcome,signal,state_generation,status,wait_state
@@ -418,7 +426,7 @@ list_mcp_servers|has_more,servers
 list_mcp_resources|cache_hint,has_more,items,kind,next_cursor,server_id
 list_mcp_tools|refreshed,response_bytes,server_id,tools,transport
 read_mcp_resource|resource_id,result,server_id
-run_shell_command|argv,returncode,stderr,stderr_truncated,stdout,stdout_truncated
+run_shell_command|argv,cwd,returncode,stderr,stderr_truncated,stdout,stdout_truncated
 revoke_capability|capability
 restore_checkpoint|cancelled_human_requests,cancelled_human_requests_page,checkpoint_id,external_effect_summary,external_effects_page,external_effects_since_checkpoint,main_state_committed,pid,post_commit_failures,post_commit_failures_page,previous_pids,previous_pids_page,publication_id,reconciliation_pending,restore_external_policy,restored_pids,restored_pids_page,status,superseded_messages,superseded_messages_page,superseded_object_tasks,superseded_object_tasks_page
 send_process_message|channel,correlation_id,kind,message_id,recipient_pid,reply_to,subject
@@ -592,7 +600,7 @@ def test_builtin_skill_catalog_has_unique_bounded_ownership() -> None:
     catalog = get_builtin_skill_catalog()
     packages = catalog.list()
 
-    assert len(packages) == 26
+    assert len(packages) == 27
     assert tuple(package.skill_id for package in packages) == BUILTIN_SKILL_IDS
 
     owners: dict[str, str] = {}
@@ -1376,7 +1384,7 @@ def test_every_builtin_skill_has_positive_and_adjacent_negative_routing(
             for case in REAL_LLM_ROUTING_CATALOG
         }
         assert set(cases) == set(BUILTIN_SKILL_IDS)
-        assert len(REAL_LLM_ROUTING_CATALOG) == len(BUILTIN_SKILL_IDS) == 26
+        assert len(REAL_LLM_ROUTING_CATALOG) == len(BUILTIN_SKILL_IDS) == 27
         visible = runtime.skills.discover_skills_result(
             actor=pid,
             limit=len(BUILTIN_SKILL_IDS),

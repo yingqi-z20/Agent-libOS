@@ -10457,11 +10457,21 @@ class SQLRuntimeStore:
         )
         return self._row_to_task_run_payload(rows[0]) if rows else None
 
-    def list_task_run_payloads(self, run_id: str) -> list[TaskRunPayload]:
+    def list_task_run_payloads(
+        self, run_id: str, *, role: str | None = None, label: str | None = None,
+    ) -> list[TaskRunPayload]:
+        filters = ["run_id = ?"]
+        params = [run_id]
+        if role is not None:
+            filters.append("role = ?")
+            params.append(role)
+        if label is not None:
+            filters.append("label = ?")
+            params.append(label)
         rows = self._query(
-            "SELECT * FROM task_run_payloads WHERE run_id = ? "
+            "SELECT * FROM task_run_payloads WHERE " + " AND ".join(filters) + " "
             "ORDER BY created_at, payload_id",
-            (run_id,),
+            tuple(params),
         )
         return [self._row_to_task_run_payload(row) for row in rows]
 
@@ -10936,6 +10946,31 @@ class SQLRuntimeStore:
             (run_id, item_id),
         )
         return self._row_to_task_run_ledger_item(rows[0]) if rows else None
+
+    def list_task_run_replay_sources(
+        self, run_id: str, pid: str, call_id: str, *, before_seq: int | None, limit: int,
+    ) -> list[TaskRunLedgerItem]:
+        """Page source references backwards from an existing transcript's call."""
+        size = self._task_run_page_limit(
+            limit, default=self.config.task_runs.ledger_page_size,
+            hard_limit=self.config.task_runs.ledger_page_hard_limit, label="TaskRun replay sources",
+        )
+        params: list[Any] = [run_id, pid]
+        if before_seq is None:
+            boundary = """seq <= (
+                SELECT MAX(seq) FROM task_run_ledger WHERE run_id = ? AND pid = ?
+                AND kind = 'llm_turn' AND status = 'result_staged' AND llm_call_id = ?
+            )"""
+            params.extend([run_id, pid, call_id])
+        else:
+            boundary = "seq < ?"
+            params.append(before_seq)
+        rows = self._query(
+            "SELECT * FROM task_run_ledger WHERE run_id = ? AND pid = ? AND kind = 'llm_turn' "
+            "AND status IN ('result_staged', 'provider_continuation') "
+            f"AND {boundary} ORDER BY seq DESC LIMIT ?", [*params, size],
+        )
+        return [self._row_to_task_run_ledger_item(row) for row in rows]
 
     def list_task_run_ledger(
         self,
@@ -13202,6 +13237,26 @@ class SQLRuntimeStore:
             )
         return [self._row_to_event(row) for row in rows]
 
+    def list_file_mutation_events(
+        self, pids: Iterable[str], *, since: str, through: str, limit: int,
+    ) -> list[Event]:
+        """Return labeled events belonging to committed filesystem mutations in a turn."""
+        owners = list(dict.fromkeys(pids))
+        if not owners or limit <= 0:
+            return []
+        placeholders = ", ".join("?" for _ in owners)
+        rows = self._query(
+            "SELECT e.* FROM external_effects f JOIN events e ON e.event_id = f.event_id "
+            f"WHERE f.pid IN ({placeholders}) AND f.provider = 'filesystem' "
+            "AND f.operation IN ('write_text', 'delete_file') AND f.state_mutation = 1 "
+            "AND f.effect_state = 'finalized' AND f.transaction_state = 'committed' "
+            "AND e.source = f.pid AND e.type = 'external_write' "
+            "AND e.created_at >= ? AND e.created_at <= ? "
+            "ORDER BY e.created_at, e.event_id LIMIT ?",
+            [*owners, since, through, limit],
+        )
+        return [self._row_to_event(row) for row in rows]
+
     def get_event(self, event_id: str) -> Event | None:
         rows = self._query("SELECT * FROM events WHERE event_id = ?", (event_id,))
         return self._row_to_event(rows[0]) if rows else None
@@ -14232,6 +14287,20 @@ class SQLRuntimeStore:
         )
         return [self._row_to_audit(row) for row in rows]
 
+    def list_message_wait_transitions(
+        self, pid: str, *, since: str, through: str, after: tuple[str, str] | None, limit: int,
+    ) -> list[AuditRecord]:
+        """Read mailbox waits and their wakes in order across an attachment gap."""
+        cursor = "AND (timestamp, record_id) > (?, ?)" if after is not None else ""
+        rows = self._query(
+            "SELECT * FROM audit_records WHERE target = ? AND timestamp >= ? AND timestamp <= ? "
+            "AND ((actor = ? AND action = 'process.message.wait') "
+            "OR (actor = 'process.message' AND action = 'process.message.wait_wake')) "
+            f"{cursor} ORDER BY timestamp, record_id LIMIT ?",
+            [f"process:{pid}", since, through, pid, *(after or ()), limit],
+        )
+        return [self._row_to_audit(row) for row in rows]
+
     def get_audit(self, record_id: str) -> AuditRecord | None:
         rows = self._query("SELECT * FROM audit_records WHERE record_id = ?", (record_id,))
         return self._row_to_audit(rows[0]) if rows else None
@@ -14333,9 +14402,11 @@ class SQLRuntimeStore:
         self,
         *,
         pid: str | None = None,
+        name: str | None = None,
         root_operation_id: str | None = None,
         roots_only: bool = False,
         state: str | None = None,
+        started_through: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
     ) -> list[OperationRecord]:
@@ -14344,6 +14415,9 @@ class SQLRuntimeStore:
         if pid is not None:
             clauses.append("pid = ?")
             params.append(pid)
+        if name is not None:
+            clauses.append("name = ?")
+            params.append(name)
         if root_operation_id is not None:
             clauses.append("root_operation_id = ?")
             params.append(root_operation_id)
@@ -14352,6 +14426,9 @@ class SQLRuntimeStore:
         if state is not None:
             clauses.append("state = ?")
             params.append(str(state))
+        if started_through is not None:
+            clauses.append("started_at <= ?")
+            params.append(started_through)
         if cursor is not None:
             cursor_row = self.get_operation(cursor)
             if cursor_row is None:
@@ -16310,6 +16387,7 @@ class SQLRuntimeStore:
         *,
         human: str | None = None,
         status: HumanRequestStatus | str | None = None,
+        created_through: str | None = None,
         limit: int | None = None,
         newest: bool = False,
     ) -> list[HumanRequest]:
@@ -16325,6 +16403,9 @@ class SQLRuntimeStore:
             selected_status = status.value if isinstance(status, HumanRequestStatus) else str(status)
             clauses.append("status = ?")
             params.append(selected_status)
+        if created_through is not None:
+            clauses.append("created_at <= ?")
+            params.append(created_through)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         direction = "DESC" if newest else "ASC"
         sql = f"SELECT * FROM human_requests{where} ORDER BY created_at {direction}, request_id {direction}"

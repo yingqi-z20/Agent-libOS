@@ -7,6 +7,7 @@ import pytest
 
 from agent_libos.models.exceptions import (
     CapabilityDenied,
+    FilesystemPathRejected,
     ProviderHostError,
     ValidationError,
 )
@@ -18,6 +19,15 @@ from agent_libos.utils.public_errors import (
     provider_error_envelope,
 )
 from agent_libos.utils.serde import dumps
+
+
+def test_file_metadata_denial_preserves_public_identity_and_internal_classification() -> None:
+    error = FilesystemPathRejected("private path metadata")
+    public = public_error_envelope(error, code="permission_denied")
+    assert public["code"] == "permission_denied"
+    assert public["error_type"] == "CapabilityDenied"
+    assert "private path" not in public["message"]
+    assert internal_exception_observation(error)["error_type"] == "FilesystemPathRejected"
 
 
 def test_internal_public_error_envelope_is_stable_and_text_free() -> None:

@@ -1,7 +1,7 @@
 # Agent libOS
 
 Agent libOS is an experimental agent-native libOS runtime written in Python,
-with an optional Electron desktop console. It models an agent as a long-running,
+with a terminal coding workbench and an optional Electron desktop console. It models an agent as a long-running,
 schedulable, interruptible, capability-controlled `AgentProcess`, rather than a
 single chat request or workflow thread.
 
@@ -33,6 +33,24 @@ This project is under active development. Current behavior is defined by the
 code and current-contract documents in the same checkout. Start with the
 [documentation home](docs/index.md); historical design material is identified
 separately below.
+
+## Terminal coding workbench
+
+Run `agent-libos` in your project directory, or open another directory with
+`agent-libos tui /path/to/project`. From a source checkout, use
+`uv sync --frozen` followed by `uv run agent-libos tui /path/to/project`.
+Review the displayed directory and trust it to enable project reads and edits.
+Use `/models` to select a configured profile before sending your first prompt.
+
+Try **“Fix the parser's handling of empty input and add a regression test.”**
+The coding agent can find the implementation and tests, load the applicable
+`AGENTS.md`, and propose the project's verification command. Expand a tool
+step to read the actual test output or review a single edit. You can also name
+specific lines with `@src/parser.py#10-24`. After reporting the test result, the agent
+asks what to do next and waits. Send your follow-up in the same input box. The PID
+and its model budget carry over, and `/diff` keeps each turn's changes. If the budget
+runs out, use `/restart <new task>` to continue the conversation with a fresh process. **Ctrl+O** opens your project's sessions and **Ctrl+P**
+opens the command palette. See the [terminal guide](docs/cli.md#terminal-workbench).
 
 ## 3 to 5 Minute Quick Start
 
@@ -352,8 +370,10 @@ migration, benchmark, or test recipe from an older README or another version.
 ## Persistent Runtime
 
 `--db user` selects the persistent
-`~/.agent-libos/runtime/agent-libos.sqlite` and is the default for the CLI,
-development GUI server, and bare `Runtime.open()`/`Runtime.aopen()`. Packaged
+`~/.agent-libos/runtime/agent-libos.sqlite` and is the default for explicit CLI
+commands, the development GUI server, and bare `Runtime.open()`/`Runtime.aopen()`.
+The terminal workbench uses a project-specific store under `~/.agent-libos/tui/`
+when launched with the default configuration and no `--db` option. Packaged
 Electron keeps its existing explicit
 `<Electron userData>/runtime/agent-libos.sqlite` target. `--db local` and
 `--db :memory:` are in-memory. A filesystem path outside the effective

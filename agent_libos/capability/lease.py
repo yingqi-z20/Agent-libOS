@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from agent_libos.capability.admission import (
     CapabilityAdmissionPort,
     install_instance_admission_guards,
@@ -20,6 +24,28 @@ CAPABILITY_LEASE_MUTATION_PUBLIC_METHODS = frozenset(
         "restore",
     }
 )
+
+_reusable_only: ContextVar[bool] = ContextVar("reusable_capabilities_only", default=False)
+
+
+@contextmanager
+def reusable_capabilities_only() -> Iterator[None]:
+    """Keep optional Host observations from spending the process's finite grants."""
+    token = _reusable_only.set(True)
+    try:
+        yield
+    finally:
+        _reusable_only.reset(token)
+
+
+def requires_reusable_capability() -> bool:
+    """Whether a compound or optional observation must skip interactive reads."""
+    return _reusable_only.get()
+
+
+def _require_finite_use_allowed() -> None:
+    if _reusable_only.get():
+        raise CapabilityDenied("Host observation requires reusable authority")
 
 
 def _positive_count(value: object, *, operation: str) -> int:
@@ -68,6 +94,7 @@ class CapabilityLeaseService:
             if cap.uses_remaining is None:
                 revalidate_admission(self._admission)
                 return cap
+            _require_finite_use_allowed()
             updated = self.store.consume_capability_uses(cap_id, count)
             if updated is None:
                 raise CapabilityDenied(f"capability use exhausted: {cap_id}")
@@ -97,6 +124,7 @@ class CapabilityLeaseService:
             cap = self._require_capability(cap_id)
             if cap.uses_remaining is None:
                 raise ValidationError(f"capability is not finite-use: {cap_id}")
+            _require_finite_use_allowed()
             reservation_id = new_id("capres")
             updated = self.store.reserve_capability_uses(
                 cap_id,

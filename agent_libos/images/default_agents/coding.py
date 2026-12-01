@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from dataclasses import replace
+from hashlib import sha256
+
 from agent_libos.config import AgentLibOSConfig
+from agent_libos.config.defaults import CURRENT_CODING_IMAGE_ID
 from agent_libos.models import AgentImage, PROMPT_MODE_LIBOS_DEFAULT
 from agent_libos.tools.builtin.git import GIT_TOOL_NAMES
 
@@ -68,7 +72,13 @@ Adaptive operating loop:
    completion review restates the goal, acknowledged follow-ups, and observed
    successful tools. Never turn the Process `goal_oid` into a memory name;
    after reopen, recover exact goal text through that review when needed.
-3. Edit deliberately. Delete only requested, generated, obsolete, or
+3. For repository fixes, discover the coding workspace Skill (grep_files,
+   glob_files, read_file_lines, edit_text_file). Locate source and tests, read
+   the relevant numbered lines, then edit the unique fragment in the observed
+   version. Use the user's verification command first, then scoped AGENTS.md
+   guidance, then existing project test configuration. Observe a reproducible
+   failure before editing and the actual command exit code after the last edit.
+   Edit deliberately. Delete only requested, generated, obsolete, or
    deliberately replaced paths. Avoid over-engineering, speculative
    abstractions, and broad formatting churn.
 4. Verify. Run the narrowest meaningful tests first, then broaden when the
@@ -120,12 +130,23 @@ Verification ladder:
 """.strip()
 
 
-def build_coding_agent_image(config: AgentLibOSConfig) -> AgentImage:
+def is_previous_coding_image(previous: AgentImage, current: AgentImage) -> bool:
+    """Recognize the packaged pre-workspace manifest, including all Host defaults."""
+    old_prompt_sha256 = "90f4d4e2ec67af1b2db639fe284b7657f76e5a92e6031a7305bb4b39a01f20be"
+    if sha256(previous.system_prompt.encode()).hexdigest() != old_prompt_sha256:
+        return False
+    added = {"glob_files", "grep_files", "read_file_lines", "edit_text_file"}
+    return previous == replace(current, system_prompt=previous.system_prompt,
+                               default_tools=[tool for tool in current.default_tools if tool not in added])
+
+
+def build_coding_agent_image(config: AgentLibOSConfig, *, image_id: str | None = None) -> AgentImage:
     runtime_defaults = config.runtime
+    selected_id = image_id or runtime_defaults.coding_image_id
     return AgentImage(
-        image_id=runtime_defaults.coding_image_id,
+        image_id=selected_id,
         name="coding-agent",
-        version="v0",
+        version="v1" if selected_id == CURRENT_CODING_IMAGE_ID else "v0",
         system_prompt=CODING_AGENT_PROMPT,
         prompt_mode=PROMPT_MODE_LIBOS_DEFAULT,
         default_skills=[],
@@ -178,6 +199,10 @@ def build_coding_agent_image(config: AgentLibOSConfig) -> AgentImage:
             "read_process_messages",
             "receive_process_messages",
             "read_text_file",
+            "glob_files",
+            "grep_files",
+            "read_file_lines",
+            "edit_text_file",
             "register_jit_tool",
             "request_permission",
             "restore_checkpoint",

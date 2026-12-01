@@ -245,6 +245,16 @@ class ShellCommandRule:
             raise ValueError("shell command rule argv must not contain NUL bytes")
 
 
+CURRENT_CODING_IMAGE_ID = "coding-agent:v1"
+LEGACY_CODING_IMAGE_ID = "coding-agent:v0"
+
+
+def is_coding_image(image_id: str, configured_id: str) -> bool:
+    return image_id == configured_id or (
+        configured_id == CURRENT_CODING_IMAGE_ID and image_id == LEGACY_CODING_IMAGE_ID
+    )
+
+
 @dataclass(frozen=True, config=_PYDANTIC_CONFIG)
 class RuntimeDefaults:
     local_store_target: str = "user"
@@ -254,7 +264,7 @@ class RuntimeDefaults:
     store_dsn: str | None = None
     workspace_namespace: str = "workspace"
     default_image_id: str = "base-agent:v0"
-    coding_image_id: str = "coding-agent:v0"
+    coding_image_id: str = CURRENT_CODING_IMAGE_ID
     default_human: str = "owner"
     terminal_channel: str = "terminal"
     run_until_idle_max_quanta: int | None = None
@@ -423,6 +433,10 @@ class GuiDefaults:
     snapshot_string_max_chars: int = 8_192
     sse_payload_max_bytes: int = 262_144
     agent_rating_comment_max_chars: int = 2_000
+    tui_poll_interval_s: StrictFloat = 0.65
+    tui_history_page_size: StrictInt = 8
+    tui_input_history_limit: StrictInt = 50
+    tui_theme: StrictStr = "textual-dark"
 
 
 @dataclass(frozen=True, config=_PYDANTIC_CONFIG)
@@ -747,6 +761,15 @@ class ToolDefaults:
     human_response_payload_max_bytes: int = 131_072
     human_response_max_depth: int = 32
     human_response_max_nodes: int = 4_096
+    coding_search_page_size: int = 50
+    coding_search_scan_bytes: int = 8 * 1_048_576
+    coding_search_timeout_s: float = 10.0
+    coding_search_pattern_max_chars: int = 512
+    coding_ignore_rule_max_chars: int = 4_096
+    coding_ignore_max_chars: int = 65_536
+    coding_ignore_max_rules: int = 1_024
+    coding_line_preview_chars: int = 2_000
+    coding_read_lines: int = 100
 
     @property
     def sleep_tool_timeout_s(self) -> float:
@@ -1267,6 +1290,15 @@ class AgentLibOSConfig:
 
     def __post_init__(self) -> None:
         _validate_config(self)
+        _validate_coding_limits(self.tools)
+
+
+def _validate_coding_limits(tools: ToolDefaults) -> None:
+    for name in ("coding_search_page_size", "coding_search_scan_bytes", "coding_search_timeout_s",
+                 "coding_search_pattern_max_chars", "coding_ignore_rule_max_chars",
+                 "coding_ignore_max_chars", "coding_ignore_max_rules",
+                 "coding_line_preview_chars", "coding_read_lines"):
+        _positive(f"tools.{name}", getattr(tools, name))
 
 
 def _validate_git_config(git: GitDefaults) -> None:
@@ -1678,10 +1710,10 @@ def _validate_mcp_config(mcp: McpDefaults) -> None:
     )
 
 
-def _validate_config(config: AgentLibOSConfig) -> None:
-    _validate_runtime_config(config.runtime)
-    _validate_data_flow_config(config.data_flow)
-    gui = config.gui
+TUI_THEME_PATTERN: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+
+
+def _validate_gui_config(gui: GuiDefaults) -> None:
     for name in (
         "event_buffer_limit",
         "request_body_max_bytes",
@@ -1695,8 +1727,13 @@ def _validate_config(config: AgentLibOSConfig) -> None:
         "snapshot_string_max_chars",
         "sse_payload_max_bytes",
         "agent_rating_comment_max_chars",
+        "tui_poll_interval_s",
+        "tui_history_page_size",
+        "tui_input_history_limit",
     ):
         _positive(f"gui.{name}", getattr(gui, name))
+    if not TUI_THEME_PATTERN.fullmatch(gui.tui_theme):
+        raise ValueError("gui.tui_theme must be a lowercase theme name such as 'textual-dark'")
     _nonnegative("gui.scheduler_shutdown_join_timeout_s", gui.scheduler_shutdown_join_timeout_s)
     _nonnegative("gui.http_shutdown_delay_s", gui.http_shutdown_delay_s)
     _nonnegative("gui.object_task_wait_default_timeout_s", gui.object_task_wait_default_timeout_s)
@@ -1708,6 +1745,11 @@ def _validate_config(config: AgentLibOSConfig) -> None:
         gui.object_task_wait_default_timeout_s,
     )
 
+
+def _validate_config(config: AgentLibOSConfig) -> None:
+    _validate_runtime_config(config.runtime)
+    _validate_data_flow_config(config.data_flow)
+    _validate_gui_config(config.gui)
     _validate_capability_config(config.capability)
     _positive("capability.regex_pattern_max_bytes", config.capability.regex_pattern_max_bytes)
     _positive("capability.regex_token_max_bytes", config.capability.regex_token_max_bytes)

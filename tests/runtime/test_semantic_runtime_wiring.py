@@ -29,6 +29,7 @@ from agent_libos.models import (
     ExternalEffectClassification,
     ExternalEffectRollbackClass,
     ExternalEffectRollbackStatus,
+    GitCommitFile,
     GitDiffResult,
     GitPath,
     GitStateToken,
@@ -755,6 +756,8 @@ def _host_result_digest_cases(marker: str) -> dict[str, object]:
             bytes=len(patch_bytes),
             sha256=hashlib.sha256(patch_bytes).hexdigest(),
         ),
+        "git_commit_files": {"file.txt": GitCommitFile("100644", len(patch_bytes), patch_bytes)},
+        "git_eol_paths": [marker],
         "git_slots_large_status": GitStatusResult(
             repository_id="repository:test",
             worktree_id="main",
@@ -804,8 +807,9 @@ def test_host_provider_result_digest_matrix_is_bounded_complete_and_payload_free
     assert first_cases.keys() == second_cases.keys()
     for case_name, first in first_cases.items():
         second = second_cases[case_name]
-        first_digest, first_descriptor = _post_commit_result_identity(first)
-        second_digest, second_descriptor = _post_commit_result_identity(second)
+        contract = "primitive.git.read" if case_name.startswith("git_") else None
+        first_digest, first_descriptor = _post_commit_result_identity(first, contract_name=contract)
+        second_digest, second_descriptor = _post_commit_result_identity(second, contract_name=contract)
 
         assert first_digest is not None, case_name
         assert second_digest is not None, case_name

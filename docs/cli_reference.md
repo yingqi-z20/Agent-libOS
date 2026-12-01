@@ -20,6 +20,7 @@ every accepted option alias is listed in the Arguments tables.
 ## Command index
 
 - [`agent-libos`](#agent-libos)
+- [`agent-libos tui`](#agent-libos-tui)
 - [`agent-libos init`](#agent-libos-init)
 - [`agent-libos demo`](#agent-libos-demo)
 - [`agent-libos audit`](#agent-libos-audit)
@@ -57,7 +58,7 @@ every accepted option alias is listed in the Arguments tables.
 usage: agent-libos [-h] [--config CONFIG] [--db DB] [--module-manifest MODULE_MANIFEST]
                    [--trusted-module TRUSTED_MODULE]
                    [--trusted-module-sha256 TRUSTED_MODULE_SHA256]
-                   {init,demo,audit,explain,llm-calls,payload-retention,processes,resources,tools,workflow,object-task,task-run,spawn,cd,exec,exit,llm-once,run,message,interrupt,checkpoint,skills,capabilities,images,jsonrpc,mcp,modules,human,semantic,store} ...
+                   {tui,init,demo,audit,explain,llm-calls,payload-retention,processes,resources,tools,workflow,object-task,task-run,spawn,cd,exec,exit,llm-once,run,message,interrupt,checkpoint,skills,capabilities,images,jsonrpc,mcp,modules,human,semantic,store} ...
 ```
 
 ### Arguments
@@ -75,6 +76,7 @@ usage: agent-libos [-h] [--config CONFIG] [--db DB] [--module-manifest MODULE_MA
 
 | Command | Description |
 | --- | --- |
+| `tui` | Open the interactive terminal coding workbench (the default in a terminal with no arguments) |
 | `init` | Initialize a runtime database |
 | `demo` | Run the deterministic coding-agent demo |
 | `audit` | Print audit trace |
@@ -105,6 +107,19 @@ usage: agent-libos [-h] [--config CONFIG] [--db DB] [--module-manifest MODULE_MA
 | `human` | Process pending human messages in terminal order |
 | `semantic` | Inspect semantic policy, FlowGraph, and settlement evidence |
 | `store` | Perform explicit offline Runtime store administration |
+
+## `agent-libos tui`
+
+```text
+usage: agent-libos tui [-h] [project]
+```
+
+### Arguments
+
+| Syntax | Required | Default | Description |
+| --- | --- | --- | --- |
+| `-h, --help` | no | — | show this help message and exit |
+| `[project]` | no | `'.'` | Project directory. Defaults to the current directory. |
 
 ## `agent-libos init`
 

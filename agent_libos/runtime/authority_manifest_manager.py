@@ -430,6 +430,14 @@ class AuthorityManifestManager:
             return None
         return self.get(manifest.manifest_id)
 
+    def is_host_terminal_helper(self, pid: str) -> bool:
+        """Host command/workspace actors use primitives directly, without agent quanta."""
+        manifest = self.store.get_authority_manifest_for_process(pid)
+        return bool(
+            manifest and manifest.issued_by == "tui.host"
+            and manifest.metadata.get("tui_role") in ("command", "workspace")
+        )
+
     def assert_capability_request(
         self,
         pid: str,

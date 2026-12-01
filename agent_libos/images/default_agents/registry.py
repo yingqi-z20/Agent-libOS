@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from agent_libos.config import DEFAULT_CONFIG, AgentLibOSConfig
+from agent_libos.config.defaults import CURRENT_CODING_IMAGE_ID, LEGACY_CODING_IMAGE_ID
 from agent_libos.images.default_agents.analysis import build_analysis_agent_image
 from agent_libos.images.default_agents.base import build_base_agent_image
 from agent_libos.images.default_agents.coding import build_coding_agent_image
@@ -25,6 +26,8 @@ def build_default_images(config: AgentLibOSConfig = DEFAULT_CONFIG) -> dict[str,
         build_review_agent_image(config),
         build_context_compressor_image(),
     ]
+    if config.runtime.coding_image_id == CURRENT_CODING_IMAGE_ID:
+        images.append(build_coding_agent_image(config, image_id=LEGACY_CODING_IMAGE_ID))
     by_id: dict[str, AgentImage] = {}
     for image in images:
         if image.image_id in by_id:

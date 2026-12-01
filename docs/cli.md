@@ -10,6 +10,7 @@ in sync with the parser.
 
 ## In this guide
 
+- [Work in a project from the terminal](#terminal-workbench)
 - [Configure the store, models, and startup modules](#configuration-file)
 - [Find a command and understand common output](#top-level-commands) and
   [exit codes and error envelopes](#exit-codes-and-error-output)
@@ -43,10 +44,11 @@ one-time migration command for legacy stores. It defaults to a rolled-back dry
 run and is not a normal Runtime control surface; see [Tool Skills](tools_and_jit.md).
 
 Use `--db` to select a runtime store. The reserved `user` target resolves to
-the persistent `~/.agent-libos/runtime/agent-libos.sqlite`; under the default
-configuration it is also the target used when `--db` is omitted, but a config
-overlay can select another target or a PostgreSQL DSN (see
-[Configuration File](#configuration-file)). The `local` and `:memory:` sentinels are
+the persistent `~/.agent-libos/runtime/agent-libos.sqlite`. The standard CLI
+commands use this target by default. The terminal workbench chooses a dedicated
+store per project when the default is in effect. An explicit `--db user`
+selects the shared user store. A config overlay can select another target or
+a PostgreSQL DSN (see [Configuration File](#configuration-file)). The `local` and `:memory:` sentinels are
 in-memory SQLite. Any other filesystem path creates or opens a persistent
 SQLite database, provided it is outside the effective model-visible workspace.
 A `postgresql://` or `postgres://` DSN opens a PostgreSQL runtime store.
@@ -72,6 +74,140 @@ Runtime domain errors are printed as a stable JSON object with
 the installed command does not expose a Python traceback for ordinary user
 errors. See [Exit codes and error output](#exit-codes-and-error-output) for the
 complete status contract.
+
+## Terminal workbench
+
+Start `agent-libos` in an interactive terminal, or use an explicit directory:
+
+```sh
+agent-libos tui ~/code/my-project
+agent-libos --db local tui ~/code/my-project
+```
+
+The first form uses a project-specific private Runtime store with the default
+Host configuration. The second opens an in-memory Runtime and session index.
+Global options such as `--config` and `--db` go before `tui`. Configure
+credentials in the Host environment. An empty session opens at the composer
+with the project, trust state and selected model in view. If a credential is
+missing, the status line names its environment variable. Open `/models` to
+select another configured profile. You can browse files, review diffs and run
+manual commands under the project's permissions without a model call.
+Choose a project directory outside the Host's user-profile storage, such as a
+repository under your home directory. The workbench rejects a project that
+contains the Host LLM profile file, even before that file exists.
+
+| Action | In the workbench |
+| --- | --- |
+| Send or edit a multiline request | Enter sends. Ctrl+J or Shift+Enter inserts a newline. Ctrl+C clears the input. |
+| Find a command | Type `/` at the start of the input and continue typing to filter. ↑ and ↓ select, Tab fills in the name, Enter runs the selection and Esc keeps the draft. `/restart` leaves room for the new task. Start a message with `//` to send a literal leading slash, for example `//home/user/project`. |
+| Include part of a file | Type `@` in prose to search. Enter or Tab inserts the selected path. Append a range such as `#10-24`, then press Enter to send. Selecting a filename with spaces inserts the required quotes. Use `\@` for a literal at sign. Email addresses, inline code and fenced code stay literal. Pasting text keeps the composer in edit mode. |
+| Recall a sent input | With the cursor on the first or last displayed line, ↑ and ↓ browse this session's recent inputs. Moving past the newest restores your draft. Drafts and the last 50 confirmed inputs per session are held in memory until exit. Set `gui.tui_input_history_limit` to change the limit. |
+| Run a command | Enter `!git status` or another command allowed by the Host's shell policy. Arguments support quoting. |
+| Review changes | Open `/diff` for the workspace, or select **Turn diff** on a message. Use ↑ and ↓ in the file list to preview a file, Enter to scroll its patch, Shift+Tab to return to the list, and Esc to close. **Full patch** includes all available sections and any truncation notices. Untracked entries in the workspace review show their recorded paths. |
+| Inspect an edit or test | Expand the tool steps in the conversation. Each edit has a local diff. A completed command shows its working directory, argument list, exit code, and bounded output. |
+| Switch conversation | Ctrl+O opens saved sessions grouped by day, starting at the current one. `/new` starts another one. |
+| Steer or stop work | Send a message to supplement an active turn. Press Esc twice within five seconds, or enter `/stop`, to stop the running turn. |
+| Scroll the conversation | PageUp and PageDown scroll half a page while you type. Ctrl+Home and Ctrl+End jump to the first and latest messages across history pages. **Jump to latest** also returns you from an older page. |
+| Retry a model interruption | When the status offers `/retry`, enter it to continue the same turn on the same PID. |
+| Restart after a budget stop | Enter `/restart <new task>` to start a fresh coding PID in this conversation. |
+| Change project trust | Use `/permissions` to inspect or revoke authorization. |
+| Find commands or exit | Ctrl+P opens the command palette, which lists suggested commands first and shows each shortcut. Ctrl+X followed by a letter runs a command directly, for example Ctrl+X N for a new session. With text selected in the input, Ctrl+X cuts it instead. F1 lists every shortcut. Ctrl+Q, or Ctrl+C twice on an empty input, closes the workbench. |
+| Change the look | `/themes` previews themes as you move through the list. Esc restores the previous theme. The selection is saved for this project. Set `gui.tui_theme` to change the default. On terminals wider than 120 columns, a sidebar shows the session title, model usage, turns and project trust. `/sidebar` hides or shows it. |
+
+Agent replies render headings, lists, quotes, inline code and highlighted code
+blocks. Consecutive tool steps collapse into one line that counts commands,
+edits, reads and model calls, and names the step that is running. A direct
+command shows its last lines until you expand it.
+Approval cards sit above the composer while you scroll the conversation. Use
+Tab or Shift+Tab to focus a card, review its operation and target, move between
+its choices with ← and →, then press Enter on the intended decision. The review panel opens beside the conversation
+at 100 columns or more and fills smaller terminals. Resizing preserves the
+selected file. A turn's patch compares the workspace at the start and end of
+execution, including concurrent edits visible in those snapshots. In a Git
+repository it also lists files written or deleted by that turn's filesystem
+primitives when their contents fall outside both snapshots, such as ignored
+files. These entries carry the recorded path and indicate that the baseline
+is unavailable. Changes made by other programs to ignored files may be absent.
+
+Trust applies to the displayed project directory. It grants workspace reads
+and writes and local Git inspection. Deletion and shell execution use separate
+Runtime policies. You can revoke trust while a direct command is running.
+The workbench applies a confirmed revocation before starting further project
+access. If another action reports that the workbench is busy, retry it after
+the current operation finishes.
+In a `!` command, quote filenames containing spaces, for
+example `!python "scripts/check files.py"`. Paths can contain backslashes.
+The workbench passes the argument list to the program directly. Pipes,
+redirection, and shell expansion require a different command.
+The project index links each conversation to its turns and
+processes. The default file-backed store and project index live under
+`~/.agent-libos/tui/`, outside the project's working tree. Reopening the same
+directory restores the last selected session. Ctrl+O opens another session.
+
+With PostgreSQL, the index follows the connected cluster, database and schema
+across password changes and equivalent connection strings. On connection
+the Host reads `pg_catalog.pg_control_system()` and the database
+and schema catalogs. PostgreSQL 17 grants ordinary roles this access by default.
+During upgrade, the workbench checks old private indexes against the Runtime's turn
+and command ownership records. If the connection string already changed,
+confirm project trust again in `/permissions` to resume matched sessions.
+An older index without matching records stays separate. If multiple older
+indexes match, the workbench reports the ambiguity before resuming any work.
+
+Each newly launched turn stays paused while the workbench attaches requested
+files, adds session history and records the input. Recovery checks the turn's
+admission record before releasing that pause.
+
+After reporting its changes and test results, the coding process asks what to do
+next and blocks on your input. You can close the terminal here and reopen it
+later. The first message after this handoff starts a new turn on the same PID.
+Messages already in its mailbox belong to the active turn, including supplements
+sent while a command awaits approval. Each handoff freezes the turn's patch
+and links the edit cards, replies and command receipts that completed within
+the turn. A descendant's work after the recorded handoff stays outside that
+turn even when the workbench collects its evidence on reconnect. The next turn uses the
+profile selected in `/models` and Runtime checks the materialized context against
+that model's data-flow policy. If the PID has a native Responses replay history,
+select its bound profile to continue on that PID. To switch profiles, use
+`/restart <new task>`. The new PID begins work after cleanup of the previous
+process tree completes. Model calls and token usage accumulate across turns on
+the same PID.
+An explicit request such as “结束会话” starts the cumulative completion review.
+Closing the interface detaches it. If a model call is interrupted during detach,
+the workbench records the interruption and offers `/retry` on reconnect. The
+Runtime drains already-dispatched operations before releasing its store lease.
+After a resource limit, use `/restart <new task>`
+to start a new PID under the current project's permissions.
+
+The workbench checks interrupted commands against Runtime records on startup.
+If those records cannot confirm a result, the command is marked `outcome_unknown`
+and requires a new submission to run again. During the same launch, retrying
+an unconfirmed draft keeps its submission ID across session switches. Sending
+the same command again after confirmation starts a new submission.
+Historical patches show the captured change even after subsequent edits.
+Classified patches and content
+removed by Host retention appear as unavailable.
+If the Host limits the workspace helper's external reads or subprocess
+resources, automatic turn snapshots are skipped. A workspace diff or file
+search still runs under those limits. A new explicit query can replace a
+stopped helper.
+
+For a coding task, describe the symptom and the expected behavior. The same
+`coding-agent:v1` image used by new CLI processes can search the project and read a
+numbered window near the end of a large file. It uses the root `AGENTS.md` and
+any applicable subdirectory instructions to choose a check. You can specify
+the command yourself. For example, ask “Fix whitespace-only input, add a
+regression test, and run the parser tests.” Follow the failed and passing
+commands in the transcript. The exit review compares the root process's command
+times with the latest recorded workspace edit by that process or its descendants.
+A denied command, timeout, or unknown outcome
+has its own status.
+
+Each edit compares the version read with the file at save time. If another
+editor has changed it, the agent can reread the file and reconcile the change.
+The edit card covers the replacement even when the file exceeds the turn
+snapshot budget. File windows and edits share their version format with
+`@path#first-last`. [Coding workspace tool details](tools_and_jit.md#coding-workspace)
 
 ## Configuration File
 
@@ -230,6 +366,7 @@ module id is known.
 ## Top-Level Commands
 
 ```text
+tui           open the terminal coding workbench for a project
 init          initialize a runtime database
 demo          run the deterministic local demo
 audit         print audit records
@@ -1032,6 +1169,16 @@ uv run agent-libos --db user run --interactive --pid <pid> --max-quanta 20
 process. When there are zero or multiple active processes, select the target
 explicitly before entering the interactive loop.
 
+When the selected PID is a root coding process, its report is followed by
+a question and a blocking receive for `--human` on `--message-channel`. Send a
+follow-up at the same prompt. The PID keeps its context and remaining model
+budget while waiting. Ask it to end the session to run its cumulative completion
+review. Use `/exit` to detach and reattach later with the same database and PID.
+On reattachment the CLI reconstructs each turn that started with a standalone
+`message` waking the recorded human/channel wait. It uses that message's delivery
+time and the corresponding reply and wait to bound the review. A workspace
+snapshot missed while detached is unavailable.
+
 Plain text sends a normal message unless a human question or approval is
 pending, in which case it answers that request.
 
@@ -1041,6 +1188,10 @@ Interactive slash commands:
 - `/message <text>`: force a normal process message.
 - `/interrupt <text>`: send an interrupt message.
 - `/pid <pid>`: switch the default target process.
+- `/stop` cancels work on the selected coding root and its descendants. If a terminal cleanup fails, repeat `/stop` to finish it.
+- `/retry` continues the same turn after a retryable model service interruption. The failed call stays in the PID's budget and history. A pending approval still requires a decision on its own card.
+- `/diff` opens the current turn’s patch and verification receipts. Use `/diff 1` to revisit the first turn. The CLI skips automatic snapshots when the PID has a finite external read, subprocess wall-time, CPU-time, or peak-memory budget. The patch identifies the reason. Otherwise, the Host records each snapshot under a `cli.workspace_snapshot` operation with actor `cli.host`. Its primitives use the selected PID’s reusable read grants and data-flow checks. The PID’s cumulative usage includes these reads, and recent event summaries report their cost under `host_resource_usage_delta`. Edit and command receipts remain available under the Host retention policy.
+- After a stop or handoff, `/restart <new task>` starts a fresh coding PID once the previous process tree finishes cleanup. The new root is published paused. If cleanup or acknowledgement fails, repeating the same `/restart` reuses that root and finishes the handoff. The Host recompiles eligible launch grants and evaluates command approvals on the new PID. While attached, the CLI can carry the original launch text as labeled history when the process can read it and data-flow policy permits sending it to the model. This temporary source expires when the CLI closes. If the original process and the temporary source have both been released, the new turn can still use its retained messages and replies.
 - `/answer <text>` or plain text while a human question is pending: answer the
   pending request.
 - `/approve` and `/reject`: resolve an ordinary approval or a permission
@@ -1052,7 +1203,13 @@ Interactive slash commands:
 - `/allow` and `/ask`: permission requests only; they map to `always_allow` and
   `ask_each_time`. `allow_once` is not a terminal response policy. A command
   that is not valid for the displayed request leaves that request pending.
-- `/exit`: leave the interactive loop.
+- `/exit` or end-of-input detaches from a coding process. An interrupted model
+  call can be retried with `/retry` after reattachment. A blocked mailbox
+  receive remains wakeable, and dispatched operations finish before shutdown.
+
+Turn reviews include authorized edits and command receipts from the selected
+coding PID and its descendants during that turn. A later command on the same
+PID stays with the turn in which it ran.
 
 ## Process Messages
 

@@ -56,6 +56,7 @@ from agent_libos.substrate import (
     SubprocessLimitExceeded,
     SubprocessLimits,
 )
+from agent_libos.tools.coding_feedback import coding_verification
 from agent_libos.utils.secure_host_files import (
     SecureDirectoryGuard,
     SecureFileDescriptor,
@@ -2590,7 +2591,7 @@ def test_git_reads_and_patch_artifacts_recover_commit_and_index_lineage(
     _init_repository(root)
     base_oid = _git(root, "rev-parse", "HEAD").strip().decode("ascii")
     secret_path = root / "secret.txt"
-    secret_path.write_text("classified from Git\n", encoding="utf-8")
+    secret_path.write_bytes(b"classified from Git\n")
     runtime = _open_runtime(root)
     try:
         writer = runtime.process.spawn(image="base-agent:v0", goal="label secret bytes")
@@ -2670,6 +2671,21 @@ def test_git_reads_and_patch_artifacts_recover_commit_and_index_lineage(
             shown_context
         )
         assert source.oid in shown_parents
+
+        with runtime.data_flow.activate(DataFlowContext()):
+            preimage = runtime.git.read_commit_file(
+                reader, committed.created_oid, "secret.txt", max_bytes=1024
+            )
+            preimage_context = runtime.data_flow.current_context()
+        assert preimage and preimage.content == b"classified from Git\n"
+        assert preimage_context.labels.sensitivity.value == "secret"
+        assert source.oid in runtime.data_flow.provenance_sources(preimage_context)[0]
+        with runtime.data_flow.activate(DataFlowContext()):
+            entries = runtime.git.read_commit_files(reader, committed.created_oid, ["secret.txt", "missing.txt"],
+                                                    max_bytes=1024, total_bytes=1024)
+            assert entries == {"secret.txt": preimage}
+            assert source.oid in runtime.data_flow.provenance_sources(runtime.data_flow.current_context())[0]
+        assert any(r.action == "primitive.git.read_commit_files" and r.actor == reader for r in runtime.audit.trace())
 
         with runtime.data_flow.activate(DataFlowContext()):
             artifact = runtime.git.create_patch(
@@ -3007,6 +3023,9 @@ def test_log_and_blame_aggregate_every_returned_commit_carrier(
             range_context = runtime.data_flow.current_context()
         assert "ancestor classified line" in ranged.patch
         assert range_context.labels.sensitivity.value == "secret"
+        with runtime.data_flow.activate(DataFlowContext()):
+            assert runtime.git.changed_commit_paths(reader, base_oid, descendant_oid) == ranged.changed_paths
+            assert runtime.data_flow.current_context().labels.sensitivity.value == "secret"
 
         with runtime.data_flow.activate(DataFlowContext()):
             blamed = runtime.git.blame(
@@ -3136,7 +3155,8 @@ def test_failed_worktree_git_write_rebinds_partially_modified_file_label(
             context=runtime.data_flow.context_from_source_oids(writer, [source.oid]),
         )
 
-        state = runtime.git.status(integrator).state.token
+        with runtime.operations.scope(kind="tool_call", actor=integrator, pid=integrator, name="tool.run_shell_command"):
+            state = runtime.git.status(integrator).state.token
         with pytest.raises(GitError):
             runtime.git.integrate(integrator, "merge", state, ref="conflict")
 
@@ -3149,6 +3169,13 @@ def test_failed_worktree_git_write_rebinds_partially_modified_file_label(
         assert binding.labels.integrity == "untrusted"
         effect = runtime.store.list_external_effects(pid=integrator)[-1]
         assert effect.transaction_state == "unknown"
+        first, = coding_verification(runtime, integrator)
+        assert first["timing"] == "workspace_change_unknown"
+        with runtime.operations.scope(kind="tool_call", actor=integrator, pid=integrator, name="tool.run_shell_command"):
+            runtime.git.status(integrator)
+        first, fresh = coding_verification(runtime, integrator)
+        assert first["timing"] == "workspace_change_unknown"
+        assert fresh["timing"] != "workspace_change_unknown"
     finally:
         runtime.close()
 
@@ -3557,6 +3584,48 @@ def test_staged_only_restore_needs_no_filesystem_authority(
         assert "b.txt" in staged_paths
     finally:
         runtime.close()
+
+
+def test_coding_verification_tracks_worktree_restore_and_recursive_deletion(tmp_path: Path) -> None:
+    from agent_libos.tools.coding_feedback import coding_verification
+
+    root = tmp_path / "repo"
+    _init_repository(root)
+    (root / "tracked.txt").write_text("changed\n", encoding="utf-8")
+    _git(root, "add", "tracked.txt")
+    generated = root / "generated"
+    generated.mkdir()
+    (generated / "output").write_text("output", encoding="utf-8")
+
+    with contextlib.closing(_open_runtime(root)) as runtime:
+        pid = runtime.process.spawn(image="base-agent:v0", goal="verify workspace edits")
+        _grant_git_authority(runtime, pid)
+        runtime.tools.configure_process_tools(pid, ["run_shell_command"], assigned_by="test")
+        runtime.shell.grant_policy(pid, "always_allow", issued_by="test")
+
+        def verify() -> None:
+            result = runtime.tools.call(pid, "run_shell_command", {"argv": ["git", "status"]})
+            assert result.ok, result.error
+
+        def timings() -> list[str]:
+            return [row["timing"] for row in coding_verification(runtime, pid)]
+
+        verify()
+        state = runtime.git.status(pid).state.token
+        _with_auto_approvals(runtime, lambda: runtime.git.restore(
+            pid, ["tracked.txt"], state, staged=True, worktree=False,
+        ))
+        assert timings() == ["before_any_edit"]
+        state = runtime.git.status(pid).state.token
+        _with_auto_approvals(runtime, lambda: runtime.git.restore(pid, ["tracked.txt"], state))
+        assert timings() == ["before_latest_edit"]
+        verify()
+        assert timings() == ["before_latest_edit", "after_latest_edit"]
+
+        runtime.filesystem.delete_directory(pid, "generated", recursive=True)
+        assert timings() == ["before_latest_edit", "before_latest_edit"]
+        verify()
+        assert timings()[-1] == "after_latest_edit"
 
 
 def test_local_branch_switch_stash_integrate_restore_reset_and_clean(tmp_path: Path) -> None:

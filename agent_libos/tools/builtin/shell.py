@@ -49,6 +49,7 @@ class RunShellCommandArgs(BaseModel):
 
 class RunShellCommandOutput(BaseModel):
     argv: list[str]
+    cwd: str
     returncode: int
     stdout: str
     stderr: str
@@ -93,6 +94,7 @@ class RunShellCommandTool(BaseAgentTool[RunShellCommandArgs]):
         stderr, stderr_truncated = _truncate(result.stderr, args.max_stderr_chars)
         return RunShellCommandOutput(
             argv=result.argv,
+            cwd=cwd,
             returncode=result.returncode,
             stdout=stdout,
             stderr=stderr,

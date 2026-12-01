@@ -148,14 +148,14 @@ def test_prompt_after_reopen_names_earlier_reads_writes_and_commands() -> None:
     with TemporaryDirectory() as tmp:
         root = Path(tmp) / "workspace"
         root.mkdir()
-        (root / "AGENTS.md").write_text("follow me\n", encoding="utf-8")
+        (root / "notes-to-read.md").write_text("follow me\n", encoding="utf-8")
         db = str(Path(tmp) / "runtime.sqlite")
         runtime = Runtime.open(db, substrate=LocalResourceProviderSubstrate(root))
         # Results dispatched through the model path become MemoryView roots,
         # which is what the reopen releases; direct broker calls would not.
         runtime.llm.client = RecordingActionClient(
             [
-                {"action": "read_text_file", "path": "AGENTS.md"},
+                {"action": "read_text_file", "path": "notes-to-read.md"},
                 {"action": "write_text_file", "path": "notes.md", "content": "PRIVATE_NOTE_BODY\n"},
             ]
         )
@@ -189,7 +189,7 @@ def test_prompt_after_reopen_names_earlier_reads_writes_and_commands() -> None:
             assert "capability_denied=" in prompt or "missing=" in prompt, prompt[-2000:]
             assert REOPEN_DIGEST_HEADING in prompt
             digest = prompt.split(REOPEN_DIGEST_HEADING, 1)[1].split("\n\n", 1)[0]
-            assert "AGENTS.md" in digest
+            assert "notes-to-read.md" in digest
             assert "notes.md (" in digest
             assert "- files deleted: notes.md" in digest
             assert "- directories ensured: scratch" in digest

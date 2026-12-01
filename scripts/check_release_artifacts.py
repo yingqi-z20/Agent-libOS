@@ -27,11 +27,14 @@ RELEASE_TARGET_VERSION = "1.6.0"
 REPOSITORY_URL = "https://github.com/yingqi-z20/Agent-libOS"
 CORE_REQUIREMENTS = (
     "jsonschema<5,>=4.25.0",
+    "markdown-it-py<5,>=4.2.0",
     "openai<3,>=2.52.0",
+    "pathspec<2,>=1.1.1",
     "psutil<8,>=7.0.0",
     "pydantic<3,>=2.13.4",
     "pyyaml<7,>=6.0.3",
     "regex<2027,>=2024.11.6",
+    "textual<9,>=8.2.8",
 )
 POSTGRES_EXTRA_REQUIREMENTS = (
     "psycopg[binary]<4,>=3.2; extra == 'postgres'",
@@ -94,6 +97,7 @@ BUILTIN_SKILL_IDS = (
     "agent-libos-human-collaboration",
     "agent-libos-runtime-session",
     "agent-libos-workspace-navigation",
+    "agent-libos-coding-workspace",
     "agent-libos-workspace-editing",
     "agent-libos-command-execution",
     "agent-libos-test-log-analysis",
@@ -121,7 +125,7 @@ BUILTIN_SKILL_ARCHIVE_PATHS = frozenset(
 )
 _BUILTIN_SKILL_MAX_FILE_BYTES = 24 * 1_024
 _BUILTIN_SKILL_MAX_INSTRUCTION_BYTES = 16 * 1_024
-_BUILTIN_SKILL_TOOL_COUNT = 101
+_BUILTIN_SKILL_TOOL_COUNT = 105
 _BUILTIN_SKILL_FRONTMATTER_FIELDS = frozenset(
     {"name", "description", "allowed-tools"}
 )
@@ -200,6 +204,8 @@ WHEEL_REQUIRED_FILES = frozenset(
         "agent_libos/__init__.py",
         "agent_libos/__main__.py",
         "agent_libos/api/cli.py",
+        "agent_libos/api/tui/__init__.py",
+        "agent_libos/api/tui/app.py",
         "agent_libos/api/gui/server.py",
         "agent_libos/storage/tool_skill_migration.py",
     }

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, fields
 from typing import Any
 
@@ -127,6 +128,16 @@ class ResourceManager:
         self._transitions = transitions or ProcessTransitionService(self.store)
         self._process_kill_finalizer: Callable[..., None] | None = None
         self._object_task_terminal_notifier: Callable[[str], None] | None = None
+        self._cli_snapshot_pid: ContextVar[str | None] = ContextVar("cli_snapshot_pid", default=None)
+
+    @contextmanager
+    def cli_workspace_observation(self, pid: str) -> Iterator[None]:
+        """Attribute Host snapshot charges while retaining the PID's normal metering and limits."""
+        token = self._cli_snapshot_pid.set(pid)
+        try:
+            yield
+        finally:
+            self._cli_snapshot_pid.reset(token)
 
     def bind_process_kill_finalizer(self, finalizer: Callable[..., None]) -> None:
         self._process_kill_finalizer = finalizer
@@ -472,11 +483,12 @@ class ResourceManager:
                 )
                 if exceeded is not None and exceeded_after_charge is None:
                     exceeded_after_charge = (latest, exceeded)
+            origin = {"initiated_by": "cli.host"} if self._cli_snapshot_pid.get() == pid else {}
             self.events.emit(
                 EventType.RESOURCE_CHARGED,
                 source=source,
                 target=pid,
-                payload={"pid": pid, "usage": to_jsonable(delta), "context": context or {}},
+                payload={"pid": pid, "usage": to_jsonable(delta), "context": context or {}, **origin},
             )
             self.audit.record(
                 actor=pid,
@@ -487,6 +499,7 @@ class ResourceManager:
                     "usage": to_jsonable(delta),
                     "charged_pids": [process.pid for process in chain],
                     "context": context or {},
+                    **origin,
                 },
             )
         if exceeded_after_charge is None:

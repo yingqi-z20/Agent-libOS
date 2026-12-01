@@ -25,6 +25,7 @@ from agent_libos.models import (
     DataSink,
     EventType,
     GitCommit,
+    GitCommitFile,
     GitDiffResult,
     GitErrorCode,
     GitOperationResult,
@@ -1297,6 +1298,295 @@ class GitPrimitive:
             flow_lock_paths=(self._normalized_worktree_root(worktree_id) or ".",),
         )
 
+    @staticmethod
+    def _path_batches(paths: tuple[bytes, ...]) -> Iterator[list[bytes]]:
+        # Leave room for Git's own prefix and quoting under the Windows 32K
+        # command-line limit. The same bound also keeps POSIX argv manageable.
+        batch: list[bytes] = []
+        size = 0
+        for path in paths:
+            cost = 2 * len(path) + 3
+            if batch and size + cost > 16_384:
+                yield batch
+                batch = []
+                size = 0
+            batch.append(path)
+            size += cost
+        if batch:
+            yield batch
+
+    def _snapshot_paths(self, paths: Iterable[str], *, allow_empty: bool = False) -> tuple[bytes, ...]:
+        selected = {}
+        total = 0
+        for number, path in enumerate(paths, 1):
+            raw = self._decode_path(path)
+            total += len(raw) + 1
+            if number > self.config.git.status_entry_hard_limit or total > self.config.git.output_hard_limit_bytes:
+                raise GitError(GitErrorCode.OUTPUT_TOO_LARGE.value, "Git snapshot path limit exceeded")
+            selected[raw] = None
+        if not selected and not allow_empty:
+            raise ValidationError("at least one Git snapshot path is required")
+        return tuple(selected)
+
+    def _snapshot_path_rows(
+        self, args: list[str], paths: tuple[bytes, ...], operation: str,
+    ) -> Iterator[tuple[bytes, bytes]]:
+        remaining = self.config.git.output_hard_limit_bytes
+        for batch in self._path_batches(paths):
+            if remaining <= 0:
+                raise GitError(GitErrorCode.OUTPUT_TOO_LARGE.value, "Git snapshot listing exceeds its byte limit")
+            listing = self._require_success(self._run(
+                [*args, "--", *self._path_argv(batch)], worktree_id="main", max_output_bytes=remaining,
+            ), operation)
+            raw = listing.stdout
+            if (len(raw) > remaining or _sha256(raw) != listing.stdout_sha256
+                    or (raw and not raw.endswith(b"\0"))):
+                raise GitError(GitErrorCode.COMMAND_FAILED.value, "incomplete Git snapshot listing")
+            remaining -= len(raw)
+            requested = set(batch)
+            for row in raw.split(b"\0"):
+                if not row:
+                    continue
+                metadata, separator, name = row.partition(b"\t")
+                if not separator:
+                    raise GitError(GitErrorCode.COMMAND_FAILED.value, "malformed Git snapshot entry")
+                if name in requested:
+                    yield name, metadata
+
+    def read_commit_file(
+        self, pid: str, commit_oid: str, path: str, *, max_bytes: int
+    ) -> GitCommitFile | None:
+        """Read an immutable preimage for a Host diff, with commit lineage."""
+        selected = self._decode_path(path)
+        entries = self._read_commit_files(
+            pid, commit_oid, (selected,), max_bytes, max_bytes, "read_commit_file",
+            {"path_sha256": _sha256(selected)},
+        )
+        return entries.get(os.fsdecode(selected))
+
+    def read_commit_files(
+        self, pid: str, commit_oid: str, paths: Iterable[str], *, max_bytes: int, total_bytes: int,
+    ) -> dict[str, GitCommitFile]:
+        """Read selected immutable entries under one authority and lineage check.
+
+        Missing paths are omitted. Non-blobs and files beyond either content
+        budget retain only their tree metadata.
+        """
+        selected = self._snapshot_paths(paths)
+        return self._read_commit_files(
+            pid, commit_oid, selected, max_bytes, total_bytes, "read_commit_files",
+            {"paths_sha256": _sha256(b"\0".join(selected)), "path_count": len(selected),
+             "total_bytes": total_bytes},
+        )
+
+    def _read_commit_files(
+        self, pid: str, commit_oid: str, paths: tuple[bytes, ...], max_bytes: int,
+        total_bytes: int, operation: str, selection: dict[str, Any],
+    ) -> dict[str, GitCommitFile]:
+        if not isinstance(commit_oid, str) or not _OID_RE.fullmatch(commit_oid):
+            raise ValidationError("commit file reads require a full object id")
+        limit = self._bounded_output_limit(max_bytes)
+        hard = self.config.git.output_hard_limit_bytes
+        if not 0 <= total_bytes <= hard:
+            raise ValidationError("Git snapshot byte budget is outside the configured bounds")
+
+        def read() -> tuple[dict[str, GitCommitFile], dict[str, Any]]:
+            oid = self._resolve_commit(commit_oid, worktree_id="main")
+            entries: dict[bytes, tuple[str, bytes, int | None]] = {}
+            # -t preserves a requested directory when a descendant path is also selected.
+            args = ["ls-tree", "-t", "-z", "-l", oid]
+            for path, metadata in self._snapshot_path_rows(args, paths, operation):
+                mode, kind, blob, raw_size = metadata.split()
+                if not _OID_RE.fullmatch(blob.decode("ascii")):
+                    raise GitError(GitErrorCode.COMMAND_FAILED.value, "malformed Git object id")
+                size = int(raw_size) if kind == b"blob" and raw_size.isdigit() else None
+                entries[path] = mode.decode("ascii"), blob, size
+            remaining = total_bytes
+            sizes: dict[bytes, int] = {}
+            retained = set()
+            for path in paths:
+                if path not in entries:
+                    continue
+                mode, blob, size = entries[path]
+                if size is not None and size <= min(limit, remaining):
+                    sizes[blob] = size
+                    remaining -= size
+                    retained.add(path)
+            bodies = self._snapshot_blob_bodies(sizes, operation)
+            files = {}
+            for path, (mode, blob, size) in entries.items():
+                content = bodies[blob] if path in retained else None
+                files[os.fsdecode(path)] = GitCommitFile(mode, size, content)
+            state = self.provider.repository_state(worktree=self._worktree_path("main"))
+            return files, {"commit_oid": oid, **selection, "worktree_id": state.layout.worktree_id,
+                           "state_token": self._state_token(state).token}
+
+        return self._read(
+            pid, operation, read, right=CapabilityRight.READ,
+            extra={"ref": commit_oid, **selection, "max_bytes": limit},
+            flow_snapshot_resolver=lambda: self._git_read_lineage_snapshot(
+                worktree_id="main", refs=(commit_oid,), include_repository_content=True,
+            ),
+        )
+
+    def _snapshot_blob_bodies(self, sizes: dict[bytes, int], operation: str) -> dict[bytes, bytes]:
+        result = {}
+        hard = self.config.git.output_hard_limit_bytes
+        batch = {}
+        framed_size = 0
+
+        def flush() -> None:
+            raw = self._require_success(self._run(
+                ["cat-file", "--batch"], stdin=b"\n".join(batch) + b"\n",
+                worktree_id="main", max_output_bytes=framed_size,
+            ), operation).stdout
+            offset = 0
+            for oid, size in batch.items():
+                header = oid + b" blob " + str(size).encode("ascii") + b"\n"
+                start = offset + len(header)
+                end = start + size
+                if not raw.startswith(header, offset) or raw[end:end + 1] != b"\n":
+                    raise GitError(GitErrorCode.COMMAND_FAILED.value, "incomplete Git blob batch")
+                result[oid] = raw[start:end]
+                offset = end + 1
+            if offset != len(raw):
+                raise GitError(GitErrorCode.COMMAND_FAILED.value, "unexpected Git blob batch data")
+
+        for oid, size in sizes.items():
+            framed = len(oid) + len(b" blob \n\n") + len(str(size)) + size
+            if batch and framed_size + framed > hard:
+                flush()
+                batch.clear()
+                framed_size = 0
+            if framed > hard:
+                # A blob can fit exactly without the batch protocol header.
+                result[oid] = self._require_success(self._run(
+                    ["cat-file", "blob", oid.decode("ascii")], worktree_id="main", max_output_bytes=size,
+                ), operation).stdout
+            else:
+                batch[oid] = size
+                framed_size += framed
+        if batch:
+            flush()
+        for oid, body in result.items():
+            header = f"blob {sizes[oid]}\0".encode("ascii")
+            digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", header, usedforsecurity=False)
+            digest.update(body)
+            if len(body) != sizes[oid] or digest.hexdigest().encode("ascii") != oid:
+                raise GitError(GitErrorCode.STALE_STATE.value, "Git blob differs from the pinned tree entry")
+        return result
+
+    def worktree_tracks_file_mode(self, pid: str) -> bool:
+        """Return whether Git uses the working file's owner-execute bit."""
+        operation = "worktree_file_mode"
+
+        def read() -> tuple[bool, dict[str, Any]]:
+            configured = self._run(["config", "--bool", "--get", "core.filemode"], worktree_id="main")
+            if configured.returncode == 1 and not configured.stdout and not configured.stderr:
+                enabled = True  # Git's default when unset.
+            else:
+                value = self._require_success(configured, operation).stdout.strip()
+                if value not in (b"true", b"false"):
+                    raise GitError(GitErrorCode.COMMAND_FAILED.value, "invalid Git file mode policy")
+                enabled = value == b"true"
+            state = self.provider.repository_state(worktree=self._worktree_path("main"))
+            return enabled, {"worktree_id": state.layout.worktree_id, "state_token": self._state_token(state).token}
+
+        return self._read(pid, operation, read)
+
+    def worktree_encodings(self, pid: str, paths: Iterable[str]) -> dict[str, str]:
+        """Read Git's declared working-tree encodings without invoking conversion filters."""
+        return self._worktree_attribute(pid, paths, "working-tree-encoding", "worktree_encodings")
+
+    def worktree_ident_paths(self, pid: str, paths: Iterable[str]) -> set[str]:
+        """Find paths where Git reports a set ident attribute."""
+        values = self._worktree_attribute(pid, paths, "ident", "worktree_ident_paths")
+        return {path for path, value in values.items() if value == "set"}
+
+    def _worktree_attribute(
+        self, pid: str, paths: Iterable[str], attribute: str, operation: str,
+    ) -> dict[str, str]:
+        selected = self._snapshot_paths(paths)
+
+        def read() -> tuple[dict[str, str], dict[str, Any]]:
+            listing = self._require_success(self._run(
+                ["check-attr", "-z", "--stdin", attribute], worktree_id="main",
+                stdin=b"\0".join(selected) + b"\0", max_output_bytes=self.config.git.output_hard_limit_bytes,
+            ), operation)
+            parts = listing.stdout.split(b"\0")
+            if (len(parts) != 3 * len(selected) + 1 or parts[-1] or tuple(parts[:-1:3]) != selected
+                    or _sha256(listing.stdout) != listing.stdout_sha256
+                    or any(attr != attribute.encode("ascii") for attr in parts[1::3])):
+                raise GitError(GitErrorCode.COMMAND_FAILED.value, "incomplete Git attributes")
+            values = {os.fsdecode(path): value.decode("ascii", errors="replace")
+                      for path, value in zip(selected, parts[2::3])
+                      if value not in {b"unspecified", b"unset"}}
+            state = self.provider.repository_state(worktree=self._worktree_path("main"))
+            return values, {"path_count": len(selected), "worktree_id": state.layout.worktree_id,
+                            "state_token": self._state_token(state).token}
+
+        return self._read(
+            pid, operation, read, extra={"path_count": len(selected), "paths_sha256": _sha256(b"\0".join(selected))},
+            flow_snapshot_resolver=lambda: self._git_read_lineage_snapshot(
+                worktree_id="main", include_index=True, include_worktree_tree=True,
+            ),
+            flow_lock_paths=(self._normalized_worktree_root("main") or ".",),
+        )
+
+    def worktree_crlf_paths(
+        self, pid: str, paths: Iterable[str], *, decoded_text_paths: Iterable[str] = (),
+    ) -> set[str]:
+        """Apply Git's EOL policy to raw CRLF paths and Host-decoded CRLF text."""
+        selected = self._snapshot_paths(paths)
+        decoded = set(self._snapshot_paths(decoded_text_paths, allow_empty=True))
+        if not decoded.issubset(selected):
+            raise ValidationError("decoded text paths must belong to the selected Git paths")
+        operation = "worktree_crlf_paths"
+        def read() -> tuple[list[str], dict[str, Any]]:
+            configured = self._run(["config", "--get", "core.autocrlf"], worktree_id="main")
+            if configured.returncode not in (0, 1):
+                self._require_success(configured, operation)
+            autocrlf = False
+            if configured.returncode == 0:
+                value = configured.stdout.strip().lower()
+                if value in {b"true", b"input", b"false"}:
+                    autocrlf = value != b"false"
+                else:
+                    # Git distinguishes a bare key from an explicit empty
+                    # string and accepts its standard boolean aliases.
+                    boolean = self._require_success(
+                        self._run(["config", "--bool", "--get", "core.autocrlf"], worktree_id="main"), operation
+                    )
+                    autocrlf = boolean.stdout.strip() == b"true"
+            normalized = set()
+            args = ["ls-files", "--eol", "--cached", "--others", "--exclude-standard", "-z"]
+            for path, fields in self._snapshot_path_rows(args, selected, operation):
+                index, worktree, attr = fields.split(None, 2)
+                policy = attr.removeprefix(b"attr/").split()
+                if b"text" in policy:
+                    normalized.add(os.fsdecode(path))
+                    continue
+                # Git's automatic mode preserves binary files and files whose
+                # index representation already carries CRLF.
+                auto = b"text=auto" in policy or (not policy and autocrlf)
+                if (auto and (worktree in {b"w/crlf", b"w/mixed"} or path in decoded)
+                        and index not in {b"i/crlf", b"i/mixed"}):
+                    normalized.add(os.fsdecode(path))
+            state = self.provider.repository_state(worktree=self._worktree_path("main"))
+            return sorted(normalized), {"worktree_id": state.layout.worktree_id,
+                                        "state_token": self._state_token(state).token}
+
+        return set(self._read(
+            pid, operation, read, extra={
+                "path_count": len(selected), "paths_sha256": _sha256(b"\0".join(selected)),
+                "decoded_text_paths_sha256": _sha256(b"\0".join(sorted(decoded))),
+            },
+            flow_snapshot_resolver=lambda: self._git_read_lineage_snapshot(
+                worktree_id="main", include_index=True, include_worktree_tree=True,
+            ),
+            flow_lock_paths=(self._normalized_worktree_root("main") or ".",),
+        ))
+
     def _bounded_output_limit(self, value: int | None, *, patch: bool = False) -> int:
         default = self.config.git.patch_max_bytes if patch else self.config.git.output_max_bytes
         hard = self.config.git.patch_hard_limit_bytes if patch else self.config.git.output_hard_limit_bytes
@@ -1352,6 +1642,32 @@ class GitPrimitive:
         args.append("--")
         args.extend(self._path_argv(paths))
         return args, base_oid, head_oid
+
+    def changed_commit_paths(self, pid: str, base: str, head: str) -> list[GitPath]:
+        """Read paths between immutable commits under the ordinary diff authority."""
+        if not all(isinstance(oid, str) and _OID_RE.fullmatch(oid) for oid in (base, head)):
+            raise ValidationError("commit path comparison requires full object ids")
+
+        def read() -> tuple[list[GitPath], dict[str, Any]]:
+            args, _, _ = self._diff_arguments(
+                scope="range", base=base, head=head, paths=(), worktree_id="main", name_only=True,
+            )
+            limit = self.config.git.output_hard_limit_bytes
+            names = self._require_success(self._run(args, worktree_id="main", max_output_bytes=limit), "diff")
+            raw = names.stdout
+            if len(raw) > limit or _sha256(raw) != names.stdout_sha256 or (raw and not raw.endswith(b"\0")):
+                raise GitError(GitErrorCode.COMMAND_FAILED.value, "incomplete Git path comparison")
+            paths = self._bounded_git_paths(raw)
+            state = self.provider.repository_state(worktree=self._worktree_path("main"))
+            return paths, {"base_oid": base, "head_oid": head, "changed_paths": len(paths), "paths_only": True,
+                           "worktree_id": state.layout.worktree_id, "state_token": self._state_token(state).token}
+
+        return self._read(
+            pid, "diff", read, right=CapabilityRight.DIFF,
+            extra={"scope": "range", "base": base, "head": head, "paths_only": True,
+                   "path_count": 0, "paths_sha256": _sha256(b"")},
+            flow_snapshot_resolver=lambda: self._range_read_flow_snapshot(base=base, head=head, worktree_id="main"),
+        )
 
     def diff(
         self,
@@ -6454,6 +6770,34 @@ class GitPrimitive:
         limit: int | None = None,
     ) -> GitStatusResult:
         return await self._async_call(self.status, pid, worktree_id=worktree_id, limit=limit)
+
+    async def aread_commit_file(
+        self, pid: str, commit_oid: str, path: str, *, max_bytes: int
+    ) -> GitCommitFile | None:
+        return await self._async_call(self.read_commit_file, pid, commit_oid, path, max_bytes=max_bytes)
+
+    async def aread_commit_files(
+        self, pid: str, commit_oid: str, paths: Iterable[str], *, max_bytes: int, total_bytes: int,
+    ) -> dict[str, GitCommitFile]:
+        return await self._async_call(self.read_commit_files, pid, commit_oid, paths,
+                                      max_bytes=max_bytes, total_bytes=total_bytes)
+
+    async def aworktree_encodings(self, pid: str, paths: Iterable[str]) -> dict[str, str]:
+        return await self._async_call(self.worktree_encodings, pid, paths)
+
+    async def aworktree_ident_paths(self, pid: str, paths: Iterable[str]) -> set[str]:
+        return await self._async_call(self.worktree_ident_paths, pid, paths)
+
+    async def aworktree_crlf_paths(
+        self, pid: str, paths: Iterable[str], *, decoded_text_paths: Iterable[str] = (),
+    ) -> set[str]:
+        return await self._async_call(self.worktree_crlf_paths, pid, paths, decoded_text_paths=decoded_text_paths)
+
+    async def aworktree_tracks_file_mode(self, pid: str) -> bool:
+        return await self._async_call(self.worktree_tracks_file_mode, pid)
+
+    async def achanged_commit_paths(self, pid: str, base: str, head: str) -> list[GitPath]:
+        return await self._async_call(self.changed_commit_paths, pid, base, head)
 
     async def adiff(
         self,

@@ -62,6 +62,7 @@ from agent_libos.llm.pending import (
     pending_resume_token,
     pending_task_run_transcript_call_id,
 )
+from agent_libos.llm.replay_projection import TOOL_RECEIPT_MARKER
 from agent_libos.llm.task_runs import (
     TaskRunDispatchDeferred,
     normalize_provider_continuation_manifest,
@@ -94,6 +95,7 @@ _TERMINAL_PROCESS_STATUSES = frozenset(
 )
 _UNKNOWN_EFFECT_STATES = frozenset({"dispatched", "unknown"})
 _SETTLED_EFFECT_STATES = frozenset({"committed", "failed", "compensated"})
+_STAGED_OUTCOME_LABEL = "Complete local TaskRun outcome awaiting settlement"
 _SIGNED_BIGINT_MAX = 2**63 - 1
 _COMMAND_RESULT_BASE_KEYS = frozenset({"schema_version", "summary"})
 _CONTROL_ADMISSION_FIELDS = frozenset(
@@ -1134,7 +1136,7 @@ class TaskRunManager:
                     ),
                 )
                 raise ValidationError("TaskRun resume transcript is invalid")
-            transcript_messages = [dict(item) for item in raw_messages]
+            transcript_messages = self._history_with_receipt_origins(run_id, pid, transcript)
             raw_transcript_labels = transcript.get("data_labels")
             if raw_transcript_labels is not None:
                 labels_to_aggregate.append(
@@ -1934,6 +1936,7 @@ class TaskRunManager:
                 not self._valid_replay_message(item) for item in prior_messages
             ):
                 raise ValidationError("TaskRun continuation transcript is invalid")
+            prior_messages = self._history_with_receipt_origins(record.run_id, pid, prior_transcript)
             now = utc_now()
             bounded = self._bounded_transcript_projection(
                 record.run_id, pid, [*prior_messages, message], prior=prior,
@@ -1960,6 +1963,7 @@ class TaskRunManager:
                 value={
                     "schema_version": 1, "call_id": selected_call_id,
                     "transcript_messages": messages, "data_labels": labels.to_dict(),
+                    "tool_receipt_origins_recorded": True,
                     "provider_continuation_manifest_sha256": manifest_sha256,
                 }, created_at=now,
             )
@@ -4283,7 +4287,7 @@ class TaskRunManager:
             payload_id=new_id("trp"),
             run_id=record.run_id,
             role="pending_action",
-            label="Complete local TaskRun outcome awaiting settlement",
+            label=_STAGED_OUTCOME_LABEL,
             value=staged,
             created_at=now,
         )
@@ -4744,7 +4748,7 @@ class TaskRunManager:
     ) -> tuple[TaskRunPayload, TaskRunPayload | None, TaskRunPayload | None, str] | None:
         new_messages = self._outcome_replay_messages(outcome)
         messages = [
-            *(dict(item) for item in prior_payload.get("transcript_messages", [])),
+            *self._history_with_receipt_origins(record.run_id, pid, prior_payload),
             *new_messages,
         ]
         now = utc_now()
@@ -4780,6 +4784,7 @@ class TaskRunManager:
                 "schema_version": 1,
                 "call_id": call_id,
                 "transcript_messages": messages,
+                "tool_receipt_origins_recorded": True,
                 "data_labels": DataLabels.aggregate(labels).to_dict(),
                 "latest_outcome_state": outcome["state"],
                 "latest_outcome_sha256": outcome_sha256,
@@ -11968,9 +11973,15 @@ class TaskRunManager:
         return value if isinstance(value, str) else canonical_task_run_json(value)
 
     @staticmethod
-    def _valid_replay_message(value: Any) -> bool:
+    def _valid_replay_message(value: Any, *, allow_local_receipt: bool = True) -> bool:
         if not isinstance(value, Mapping):
             return False
+        if TOOL_RECEIPT_MARKER in value:
+            return (
+                allow_local_receipt and value[TOOL_RECEIPT_MARKER] is True
+                and value.get("role") == "assistant" and isinstance(value.get("content"), str)
+                and set(value) == {"role", "content", TOOL_RECEIPT_MARKER}
+            )
         role = value.get("role")
         if role not in {"assistant", "tool", "user"}:
             return False
@@ -12013,6 +12024,68 @@ class TaskRunManager:
         canonical_task_run_json(selected)
         return selected
 
+    def _history_with_receipt_origins(
+        self, run_id: str, pid: str, transcript: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        messages = [dict(item) for item in transcript.get("transcript_messages", [])]
+        head = transcript.get("latest_outcome_sha256")
+        call_id = transcript.get("call_id")
+        if not messages or transcript.get("tool_receipt_origins_recorded") is True:
+            return messages
+        if not isinstance(call_id, str) or not call_id or not isinstance(head, str) or not head:
+            return messages
+        # Only replace the original messages after the entire visible suffix
+        # matches. A compacted transcript can begin partway through a batch.
+        recovered: list[dict[str, Any]] = []
+        try:
+            for item in self._legacy_replay_sources(run_id, pid, call_id, head, len(messages)):
+                for matched in reversed(self._staged_replay_messages(item)):
+                    original = messages[-len(recovered) - 1]
+                    if {k: v for k, v in matched.items() if k != TOOL_RECEIPT_MARKER} != original:
+                        return messages
+                    recovered.append(matched)
+                    if len(recovered) == len(messages):
+                        return list(reversed(recovered))
+        except (ValidationError, KeyError, TypeError, ValueError):
+            return messages
+        return messages
+
+    def _legacy_replay_sources(
+        self, run_id: str, pid: str, call_id: str, head: str, visible_messages: int,
+    ) -> Iterator[TaskRunLedgerItem]:
+        before = None
+        remaining = self.config.task_runs.recovery_page_hard_limit
+        anchored = False
+        while remaining > 0:
+            limit = min(remaining, visible_messages, self.config.task_runs.ledger_page_size)
+            page = self._store.list_task_run_replay_sources(run_id, pid, call_id, before_seq=before, limit=limit)
+            for item in page:
+                if not anchored:
+                    anchored = item.llm_call_id == call_id and item.metadata.get("outcome_sha256") == head
+                    if not anchored:
+                        continue
+                if item.status == "provider_continuation":
+                    return
+                yield item
+            if len(page) < limit:
+                return
+            before = page[-1].seq
+            remaining -= len(page)
+
+    def _staged_replay_messages(self, item: TaskRunLedgerItem) -> list[dict[str, Any]]:
+        payload = self._store.get_task_run_payload(item.payload_id) if item.payload_id else None
+        if (payload is None or payload.run_id != item.run_id or payload.role != "pending_action"
+                or payload.label != _STAGED_OUTCOME_LABEL):
+            raise ValidationError("TaskRun replay source lost its staged payload")
+        wrapper = self._decode_payload(payload, role="pending_action")
+        outcome = self._validated_outcome_manifest(wrapper["outcome"])
+        digest = self._sha256(outcome)
+        if (wrapper.get("kind") != "completed_outcome" or wrapper.get("state") != "staged"
+                or wrapper.get("call_id") != item.llm_call_id or wrapper.get("outcome_sha256") != digest
+                or item.metadata.get("outcome_sha256") != digest):
+            raise ValidationError("TaskRun replay source does not match its ledger binding")
+        return self._outcome_replay_messages(outcome)
+
     def _outcome_replay_messages(
         self,
         outcome: Mapping[str, Any],
@@ -12021,7 +12094,7 @@ class TaskRunManager:
         if isinstance(result, Mapping):
             explicit = result.get("transcript_messages")
             if isinstance(explicit, list) and all(
-                self._valid_replay_message(item) for item in explicit
+                self._valid_replay_message(item, allow_local_receipt=False) for item in explicit
             ):
                 return [dict(item) for item in explicit]
         # Keep the replay projection provider-independent and free of the
@@ -12035,6 +12108,16 @@ class TaskRunManager:
         }
         if role == "tool":
             message["tool_call_id"] = str(result["tool_call_id"])
+        elif (
+            outcome["state"] == "completed"
+            and isinstance(result, Mapping)
+            and "transcript_messages" not in result
+        ):
+            action = result.get("action")
+            if result.get("parallel_tool_calls") is True or (
+                isinstance(action, Mapping) and action.get("action") in ("read_text_file", "write_text_file")
+            ):
+                message[TOOL_RECEIPT_MARKER] = True
         return [message]
 
     def _bounded_transcript_projection(

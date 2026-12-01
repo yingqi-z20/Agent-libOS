@@ -13,6 +13,7 @@ import zipfile
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
 
 from agent_libos import __version__
 from agent_libos.config import DEFAULT_CONFIG
@@ -338,8 +339,14 @@ def test_build_backend_runtime_dependencies_and_project_urls_are_bounded() -> No
         "psutil>=7.0.0,<8",
         "pydantic>=2.13.4,<3",
         "jsonschema>=4.25.0,<5",
+        "markdown-it-py>=4.2.0,<5",
+        "pathspec>=1.1.1,<2",
         "pyyaml>=6.0.3,<7",
         "regex>=2024.11.6,<2027",
+        "textual>=8.2.8,<9",
+    }
+    assert {Requirement(dep) for dep in CORE_REQUIREMENTS} == {
+        Requirement(dep) for dep in pyproject["project"]["dependencies"]
     }
     assert pyproject["project"]["optional-dependencies"] == {
         "postgres": ["psycopg[binary]>=3.2,<4"],
@@ -1280,7 +1287,7 @@ def test_release_artifacts_require_the_complete_builtin_skill_catalog() -> None:
     assert _BUILTIN_SKILL_MAX_INSTRUCTION_BYTES == 16 * 1_024
     assert _BUILTIN_SKILL_MAX_FILE_BYTES == 24 * 1_024
     assert _BUILTIN_SKILL_MAX_FILE_BYTES > _BUILTIN_SKILL_MAX_INSTRUCTION_BYTES
-    assert len(BUILTIN_SKILL_ARCHIVE_PATHS) == 26
+    assert len(BUILTIN_SKILL_ARCHIVE_PATHS) == 27
     assert BUILTIN_SKILL_ARCHIVE_PATHS <= WHEEL_REQUIRED_FILES
     assert BUILTIN_SKILL_ARCHIVE_PATHS <= SDIST_REQUIRED_FILES
 
@@ -2032,7 +2039,6 @@ def test_release_workflow_preserves_and_clean_installs_validated_artifacts() -> 
     assert python_matrix["lane"] == [
         "unit",
         "self-evolution",
-        "providers",
     ]
     assert python_matrix["include"] == [
         {
@@ -2093,6 +2099,26 @@ def test_release_workflow_preserves_and_clean_installs_validated_artifacts() -> 
         {
             "python-version": "3.14",
             "lane": "benchmark",
+            "shard_args": "--shard-count 2 --shard-index 1",
+        },
+        {
+            "python-version": "3.11",
+            "lane": "providers",
+            "shard_args": "--shard-count 2 --shard-index 0",
+        },
+        {
+            "python-version": "3.11",
+            "lane": "providers",
+            "shard_args": "--shard-count 2 --shard-index 1",
+        },
+        {
+            "python-version": "3.14",
+            "lane": "providers",
+            "shard_args": "--shard-count 2 --shard-index 0",
+        },
+        {
+            "python-version": "3.14",
+            "lane": "providers",
             "shard_args": "--shard-count 2 --shard-index 1",
         },
     ]
@@ -2230,7 +2256,7 @@ def test_release_workflow_preserves_and_clean_installs_validated_artifacts() -> 
                     "marker": "platform_linux",
                 },
                 {
-                    "runner": "macos-14",
+                    "runner": "macos-15",
                     "marker": "platform_darwin",
                 },
                 {
@@ -2542,7 +2568,7 @@ def test_release_workflow_preserves_and_clean_installs_validated_artifacts() -> 
     assert mcp_native_job["runs-on"] == "${{ matrix.os }}"
     assert mcp_native_job["strategy"] == {
         "fail-fast": False,
-        "matrix": {"os": ["windows-latest", "macos-14"]},
+        "matrix": {"os": ["windows-latest", "macos-15"]},
     }
     assert mcp_native_job["name"] == "mcp native transport (${{ matrix.os }})"
     native_test = next(
@@ -2708,8 +2734,8 @@ def test_release_workflow_preserves_and_clean_installs_validated_artifacts() -> 
         assert "scripts/smoke_mcp_installed_mrtr_tasks.py" in command
         assert "[mcp]" in command
         assert "get_builtin_skill_catalog" in command
-        assert "len(catalog.list()) == 26" in command
-        assert "len(owned) == 101" in command
+        assert "len(catalog.list()) == 27" in command
+        assert "len(owned) == 105" in command
         assert "runtime.tools.list()" in command
         assert "owned == registered" in command
         assert "runtime.skills.discover_skills_result" in command
@@ -2726,6 +2752,8 @@ def test_release_workflow_preserves_and_clean_installs_validated_artifacts() -> 
         for entrypoint in EXPECTED_CONSOLE_SCRIPTS:
             assert f'/{entrypoint}" --help' in command
     sdist_step = str(sdist_install_step["run"])
+    assert ('"$GITHUB_WORKSPACE/scripts/smoke_tui_terminal.py" '
+            '"$GITHUB_WORKSPACE/.release-venv/bin/agent-libos"') in str(wheel_install_step["run"])
     install_index = sdist_step.index(
         "uv pip install --python .release-sdist-venv/bin/python"
     )

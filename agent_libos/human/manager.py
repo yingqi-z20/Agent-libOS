@@ -6,7 +6,6 @@ import hashlib
 import hmac
 import math
 import threading
-import unicodedata
 from contextvars import ContextVar
 from typing import Any, Callable, Iterable, Mapping
 
@@ -74,7 +73,9 @@ from agent_libos.ports import (
     OperationPort,
     ProcessMessagePort,
 )
+from agent_libos.models.human import is_committed_output
 from agent_libos.human.delivery import HumanDeliveryService
+from agent_libos.human.terminal import terminal_safe_text as _terminal_safe_text
 from agent_libos.human.presentation import HumanPresentationService
 from agent_libos.human.requests import HumanRequestService
 from agent_libos.utils.serde import dumps, to_jsonable
@@ -122,51 +123,6 @@ _AUTHORITY_REQUEST_SHAPES: dict[str, tuple[str, frozenset[str]]] = {
     ),
 }
 _PRESENTATION_RECEIPT_PER_REQUEST_MULTIPLIER = 4
-_TERMINAL_NAMED_CONTROL_ESCAPES = {
-    "\a": r"\a",
-    "\b": r"\b",
-    "\t": r"\t",
-    "\n": r"\n",
-    "\v": r"\v",
-    "\f": r"\f",
-    "\r": r"\r",
-}
-_TERMINAL_NONPRINTING_CATEGORIES = frozenset(
-    {"Cc", "Cf", "Cs", "Zl", "Zp"}
-)
-
-
-def _terminal_safe_text(value: Any) -> str:
-    """Encode one untrusted terminal field without altering Host layout.
-
-    Callers apply this helper only to dynamic fragments.  Newlines inserted by
-    the Host's presentation templates therefore remain real layout, while C0,
-    DEL/C1, Unicode line separators, every Unicode format control, and lone
-    surrogate code points from a request become visible ASCII escape
-    sequences.  Escaping ESC and the C1 CSI/OSC bytes prevents ANSI/ECMA-48
-    control sequence injection; encoding all ``Cf`` characters covers bidi
-    controls and visually hidden format characters; encoding ``Cs`` prevents
-    an invalid UTF-8 surrogate from crashing the provider boundary.
-    """
-
-    raw = value if isinstance(value, str) else str(value)
-    encoded: list[str] = []
-    for character in raw:
-        named = _TERMINAL_NAMED_CONTROL_ESCAPES.get(character)
-        if named is not None:
-            encoded.append(named)
-            continue
-        codepoint = ord(character)
-        category = unicodedata.category(character)
-        if category == "Cc" and codepoint <= 0xFF:
-            encoded.append(f"\\x{codepoint:02x}")
-        elif category in _TERMINAL_NONPRINTING_CATEGORIES and codepoint <= 0xFFFF:
-            encoded.append(f"\\u{codepoint:04x}")
-        elif category in _TERMINAL_NONPRINTING_CATEGORIES:
-            encoded.append(f"\\U{codepoint:08x}")
-        else:
-            encoded.append(character)
-    return "".join(encoded)
 
 
 def _json_size_bytes(value: Any) -> int:
@@ -348,6 +304,10 @@ def _redact_human_value(value: Any) -> Any:
     if isinstance(value, list):
         return [_redact_human_value(item) for item in value]
     return value
+
+
+class _TerminalRequestOwner(ValidationError):
+    """The process ended before a new Human request could be persisted."""
 
 
 class HostSemanticMachineSettlementPort:
@@ -749,7 +709,7 @@ class HumanObjectManager:
         with self.requests.transaction():
             process = self.processes.get_process(pid)
             if process is not None and process.status in self.TERMINAL_PROCESS_STATUSES:
-                raise ValidationError(
+                raise _TerminalRequestOwner(
                     f"terminal process cannot create human requests: {pid} status={process.status.value}"
                 )
             self.requests.insert(human_request)
@@ -1704,6 +1664,7 @@ class HumanObjectManager:
         provider: Any,
         pid: str | None = None,
         limit: int | None = None,
+        pending_only: bool = False,
     ) -> builtins.list[dict[str, Any]]:
         """Project Human requests through one release-aware provider boundary."""
 
@@ -1712,6 +1673,7 @@ class HumanObjectManager:
             provider=provider,
             pid=pid,
             limit=limit,
+            pending_only=pending_only,
         )
         return views
 
@@ -1722,6 +1684,7 @@ class HumanObjectManager:
         provider: Any,
         pid: str | None = None,
         limit: int | None = None,
+        pending_only: bool = False,
     ) -> tuple[builtins.list[dict[str, Any]], bool]:
         """Return one bounded presentation window and an exact-more signal.
 
@@ -1738,9 +1701,10 @@ class HumanObjectManager:
             isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
         ):
             raise ValidationError("Human presentation limit must be a positive integer")
-        selected = self.list(
-            pid=pid,
-            limit=None if limit is None else limit + 1,
+        fetch_limit = None if limit is None else limit + 1
+        selected = (
+            self.requests.list(pid=pid, status=HumanRequestStatus.PENDING, limit=fetch_limit)
+            if pending_only else self.list(pid=pid, limit=fetch_limit)
         )
         views: builtins.list[dict[str, Any]] = []
         emitted: set[str] = set()
@@ -1756,11 +1720,11 @@ class HumanObjectManager:
                 request,
                 presentation=presentation,
                 provider=provider,
+                pending_only=pending_only,
             )
-            payload = view.get("payload", {})
+            payload = view["payload"]
             if (
-                isinstance(payload, Mapping)
-                and payload.get("type") != "data_release_approval"
+                payload.get("type") != "data_release_approval"
                 and payload.get("release_required") is True
             ):
                 release_id = view.get("release_request_id")
@@ -1801,6 +1765,7 @@ class HumanObjectManager:
         *,
         presentation: str,
         provider: Any,
+        pending_only: bool = False,
     ) -> dict[str, Any]:
         """Return one request only after its presentation Sink authorizes it."""
 
@@ -1814,6 +1779,8 @@ class HumanObjectManager:
         # dispatch-time revalidation.
         with self.processes.locked():
             fresh = self.get(request.request_id)
+            if pending_only and fresh.status != HumanRequestStatus.PENDING:
+                return self._withheld_public_request_view(fresh, presentation=selected_presentation)
             if (
                 self._has_terminal_retry_fence_marker(fresh)
                 or fresh.request_id in self._terminal_retry_fences
@@ -1821,14 +1788,20 @@ class HumanObjectManager:
                 # A provider may already have observed the request.  GUI/API
                 # presentation is another provider boundary, so expose only a
                 # metadata-only recovery view until the Host reconciles it.
-                return self._withheld_public_request_view(fresh)
+                return self._withheld_public_request_view(fresh, presentation=selected_presentation)
+            if (
+                selected_presentation == "tui"
+                and fresh.payload.get("type") == "output"
+                and not self._is_committed_output(fresh)
+            ):
+                return self._withheld_public_request_view(fresh, presentation=selected_presentation)
             raw = self._raw_public_request_view(fresh)
             if fresh.payload.get("type") == "data_release_approval":
                 return raw
 
             context = self._presentation_data_flow_context(fresh)
             if context is None:
-                return self._withheld_public_request_view(fresh)
+                return self._withheld_public_request_view(fresh, presentation=selected_presentation)
             manager = self.data_flow
             sink = self._presentation_sink(fresh, selected_presentation)
             view_sha256 = hashlib.sha256(
@@ -1864,7 +1837,7 @@ class HumanObjectManager:
                     HumanRequestStatus.REJECTED,
                     HumanRequestStatus.CANCELLED,
                 }:
-                    return self.public_request_view(fresh)
+                    return self._withheld_public_request_view(fresh, presentation=selected_presentation)
 
                 # A successful first delivery persists the hidden visibility
                 # receipt through one more HumanRequest CAS.  Test an approved
@@ -1889,6 +1862,9 @@ class HumanObjectManager:
                     raw = settled_raw
                     view_sha256 = settled_sha256
                 else:
+                    owner = self.processes.get_process(fresh.pid)
+                    if owner is not None and owner.status in self.TERMINAL_PROCESS_STATUSES:
+                        return self._withheld_public_request_view(fresh, presentation=selected_presentation)
                     # Creating or replacing a presentation release persists a
                     # hidden link on the parent through HumanRequest CAS.  The
                     # link and the later visibility receipt are excluded from
@@ -1919,8 +1895,35 @@ class HumanObjectManager:
                 view_sha256=view_sha256,
                 release_required=release_required,
             )
-        except (HumanApprovalRequired, CapabilityDenied):
-            return self._withheld_public_request_view(self.get(fresh.request_id))
+        except (HumanApprovalRequired, CapabilityDenied, _TerminalRequestOwner):
+            return self._withheld_public_request_view(self.get(fresh.request_id), presentation=selected_presentation)
+
+    def present_delivered_output(
+        self, pid: str, request_id: str, *, presentation: str, provider: Any,
+    ) -> tuple[str, DataFlowContext] | None:
+        """Hand off a committed frozen reply and its labels for cross-turn context.
+
+        The caller carries these labels to the receiving process and its LLM
+        Sink. A Human release alone never authorizes a new model delivery.
+        """
+        request = self.get(request_id)
+        if request.pid != pid or not self._is_committed_output(request):
+            return None
+        view = self.present_request_view(request, presentation=presentation, provider=provider)
+        message = view["payload"].get("message")
+        if view["payload"].get("type") != "output" or not isinstance(message, str):
+            return None
+        with self.processes.locked():
+            current = self.get(request_id)
+            if (
+                current.revision != view["revision"]
+                or current.payload.get("message") != message
+                or not self._is_committed_output(current)
+                or self.is_request_withheld_for_presentation(current, presentation=presentation)
+            ):
+                return None
+            flow = self._presentation_data_flow_context(current)
+            return (message, flow) if flow is not None else None
 
     def is_request_withheld_for_presentation(
         self,
@@ -1939,6 +1942,9 @@ class HumanObjectManager:
         selected_presentation = self.presentation.normalize(presentation)
         request_id = request.request_id if isinstance(request, HumanRequest) else request
         fresh = self.get(request_id)
+        if selected_presentation == "tui" and fresh.payload.get("type") == "output":
+            if not self._is_committed_output(fresh):
+                return True
         if fresh.payload.get("type") == "data_release_approval":
             return False
 
@@ -2226,10 +2232,10 @@ class HumanObjectManager:
                 dumps(to_jsonable(latest_view)).encode("utf-8")
             ).hexdigest()
             if latest_sha256 != view_sha256:
-                raise CapabilityDenied("Human GUI view changed before presentation")
+                raise CapabilityDenied("Human view changed before presentation")
             release_id = self._linked_presentation_release_id(latest, presentation)
             if release_id is None:
-                raise CapabilityDenied("Human GUI release link is missing")
+                raise CapabilityDenied("Human presentation release link is missing")
             raw_visible = latest.payload.get(_DATA_RELEASE_VISIBLE_KEY)
             visible = dict(raw_visible) if isinstance(raw_visible, Mapping) else {}
             visible[presentation] = {
@@ -2250,7 +2256,7 @@ class HumanObjectManager:
             ) as protected:
                 presented = protected.call(
                     ProviderPhase(
-                        "gui_presentation",
+                        f"{presentation}_presentation",
                         state_mutation=False,
                         information_flow=True,
                     ),
@@ -2261,7 +2267,7 @@ class HumanObjectManager:
                     raise ValidationError("Human presentation provider returned an invalid view")
                 if presented != public_view:
                     raise ValidationError(
-                        "Human GUI presentation provider altered the release-bound view"
+                        "Human presentation provider altered the release-bound view"
                     )
                 return protected.complete(
                     presented,
@@ -2300,14 +2306,17 @@ class HumanObjectManager:
 
         return self._project_public_request_view(request, force_withhold=False)
 
-    def _withheld_public_request_view(self, request: HumanRequest) -> dict[str, Any]:
-        return self._project_public_request_view(request, force_withhold=True)
+    def _withheld_public_request_view(
+        self, request: HumanRequest, *, presentation: str | None = None,
+    ) -> dict[str, Any]:
+        return self._project_public_request_view(request, force_withhold=True, presentation=presentation)
 
     def _project_public_request_view(
         self,
         request: HumanRequest,
         *,
         force_withhold: bool,
+        presentation: str | None = None,
     ) -> dict[str, Any]:
 
         selected = to_jsonable(request)
@@ -2317,7 +2326,11 @@ class HumanObjectManager:
         release_parent_id = request.payload.get(_DATA_RELEASE_FOR_REQUEST_KEY)
         if isinstance(release_parent_id, str) and release_parent_id:
             selected["release_for_request_id"] = release_parent_id
-        release_request_id = request.payload.get(_DATA_RELEASE_REQUEST_KEY)
+        release_request_id = (
+            self._linked_presentation_release_id(request, presentation)
+            if presentation is not None
+            else request.payload.get(_DATA_RELEASE_REQUEST_KEY)
+        )
         if isinstance(release_request_id, str) and release_request_id:
             selected["release_request_id"] = release_request_id
         if not force_withhold and not self._withhold_request_payload_from_observers(request):
@@ -2340,7 +2353,7 @@ class HumanObjectManager:
             ),
         }
         if request.decision is not None:
-            selected["decision"] = _sanitize_human_observability(request.decision)
+            selected["decision"] = _sanitize_human_observability(request.decision, metadata_only=True)
         return selected
 
     def _withhold_request_payload_from_observers(self, request: HumanRequest) -> bool:
@@ -2888,6 +2901,9 @@ class HumanObjectManager:
                         response_receipt=preview_receipt,
                     )
                     return request
+                if required_presentation is not None and self.presentation.normalize(required_presentation) == "tui":
+                    if type(expected_revision) is not int or expected_revision != request.revision:
+                        raise ValidationError("TUI Human request revision changed; review the current request")
                 preview_receipt = self._require_semantic_response_fence(
                     request,
                     expected_revision=expected_revision,
@@ -5135,6 +5151,8 @@ class HumanObjectManager:
         except (TypeError, ValueError) as exc:
             raise ValidationError(f"Human request has invalid trusted data-flow context: {exc}") from exc
 
+    _is_committed_output = staticmethod(is_committed_output)
+
     def _presentation_data_flow_context(
         self,
         request: HumanRequest,
@@ -5157,14 +5175,7 @@ class HumanObjectManager:
         """
 
         context = self._request_data_flow_context(request)
-        decision = request.decision
-        if not (
-            request.payload.get("type") == "output"
-            and request.status == HumanRequestStatus.DELIVERED
-            and isinstance(decision, Mapping)
-            and decision.get("delivery_committed") is True
-            and decision.get("delivered") is True
-        ):
+        if not self._is_committed_output(request):
             return context
 
         message = request.payload.get("message")
@@ -5221,6 +5232,8 @@ class HumanObjectManager:
     def recover_prepared_output(self, effect: Any) -> None:
         """Undo a durable output claim that never reached the Human provider."""
 
+        if self.presentation.is_prepared_view(effect):
+            return  # Displaying an existing request never claims its delivery.
         context = effect.provider_metadata.get("context")
         request_id = context.get("request_id") if isinstance(context, dict) else None
         if not isinstance(request_id, str) or not request_id:

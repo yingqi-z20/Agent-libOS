@@ -19,6 +19,7 @@ from jsonschema.validators import validator_for as jsonschema_validator_for
 
 from agent_libos.capability.manager import CapabilityManager
 from agent_libos.config import DEFAULT_CONFIG, AgentLibOSConfig
+from agent_libos.config.defaults import is_coding_image
 from agent_libos.models import (
     AgentImage,
     Capability,
@@ -485,6 +486,13 @@ class ImageRegistryPrimitive:
 
         if not actor.startswith("module:"):
             raise ValidationError("module image registration requires a module actor")
+        candidate = self._coerce_image(image)
+        if (
+            actor == "module:agent-libos-core:v0"
+            and candidate.version == "v0"
+            and is_coding_image(candidate.image_id, self.config.runtime.coding_image_id)
+        ):
+            return self._register_core_coding_image(candidate, actor)
         return self._register(
             image,
             actor=actor,
@@ -493,6 +501,21 @@ class ImageRegistryPrimitive:
             source=None,
             module_replay_actor=actor,
         )
+
+    def _register_core_coding_image(self, candidate: AgentImage, actor: str) -> ImageRegistrationResult:
+        from agent_libos.images.default_agents.coding import build_coding_agent_image, is_previous_coding_image
+
+        with self._atomic_image_registration(candidate.image_id):
+            row = self.store.get_image(candidate.image_id) if self.store is not None else None
+            # A PID and a durable TaskRun bind the exact manifest under this ID.
+            # Rehydrate the known earlier release unchanged. New work selects v1.
+            if (row is not None and row[1].get("registered_by") == actor
+                    and candidate.image_id not in self.images
+                    and candidate == build_coding_agent_image(self.config, image_id=candidate.image_id)
+                    and is_previous_coding_image(row[0], candidate)):
+                candidate = row[0]
+            return self._register(candidate, actor=actor, replace=False, require_capability=False,
+                                  source=None, module_replay_actor=actor)
 
     def _register(
         self,

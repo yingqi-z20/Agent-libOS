@@ -90,6 +90,7 @@ from agent_libos.runtime.explain_manager import ExplainManager
 from agent_libos.runtime.image_boot import ImageBootService
 from agent_libos.runtime.image_artifact import ImageArtifactLoader
 from agent_libos.runtime.image_package import ImagePackageInstaller
+from agent_libos.runtime.coding_guidance import CodingGuidance
 from agent_libos.runtime.image_registry import ImageCatalog, ImageRegistryPrimitive
 from agent_libos.runtime.lifecycle import RuntimeLifecycle, RuntimeRegistryLock
 from agent_libos.runtime.message_manager import ProcessMessageManager
@@ -5537,6 +5538,7 @@ class RuntimeBuilder(Generic[RuntimeT]):
             skip_pid=lambda pid: (
                 host.object_tasks.is_runner_pid(pid)
                 or host.task_runs.should_skip_pid(pid)
+                or host.authority_manifests.is_host_terminal_helper(pid)
             ),
             cancel_process=host.process.cancel,
             blocking_work=host.blocking_work,
@@ -5576,6 +5578,7 @@ class RuntimeBuilder(Generic[RuntimeT]):
         )
         host.checkpoint.bind_modules(host.modules)
         cls._configure_image_boot(host)
+        host.coding_guidance = CodingGuidance(host)
         with host.lifecycle.recovery_lease():
             host.llm = LLMProcessExecutor(
                 unit_of_work=host.uow,
@@ -5600,6 +5603,7 @@ class RuntimeBuilder(Generic[RuntimeT]):
                 blocking_work=host.blocking_work,
                 task_runs=host.task_runs,
                 file_resource_resolver=host.filesystem.resource_for,
+                project_guidance=host.coding_guidance,
                 host_semantic_result_observer=(
                     host.semantic_runtime_flow.observe_model_output
                 ),

@@ -55,6 +55,24 @@ def _set_user_home(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
 
 class TestConfigDefaults:
 
+    @pytest.mark.parametrize(("name", "value"), [
+        ("tui_poll_interval_s", 0), ("tui_poll_interval_s", float("inf")), ("tui_poll_interval_s", True),
+        ("tui_history_page_size", -1), ("tui_history_page_size", 2.5), ("tui_history_page_size", True),
+        ("tui_input_history_limit", 0), ("tui_input_history_limit", 2.5), ("tui_input_history_limit", True),
+    ])
+    def test_tui_polling_and_paging_require_positive_numeric_settings(self, name, value) -> None:
+        assert DEFAULT_CONFIG.gui.tui_poll_interval_s == 0.65
+        assert DEFAULT_CONFIG.gui.tui_history_page_size == 8
+        assert DEFAULT_CONFIG.gui.tui_input_history_limit == 50
+        with pytest.raises(PydanticValidationError, match=name):
+            AgentLibOSConfig(gui=replace(DEFAULT_CONFIG.gui, **{name: value}))
+
+    @pytest.mark.parametrize("value", ["", "Textual-Dark", "../dark", "dark theme", "-dark", "d" * 65])
+    def test_tui_theme_must_be_a_lowercase_theme_name(self, value) -> None:
+        assert DEFAULT_CONFIG.gui.tui_theme == "textual-dark"
+        with pytest.raises(PydanticValidationError, match="tui_theme"):
+            AgentLibOSConfig(gui=replace(DEFAULT_CONFIG.gui, tui_theme=value))
+
     def test_jit_validation_default_allows_cold_deno_startup(self) -> None:
         assert DEFAULT_CONFIG.tools.jit_validation_timeout_s == 15.0
 
@@ -1577,7 +1595,8 @@ class TestConfigDefaults:
         runtime = Runtime(SQLiteStore(':memory:'), llm_client=ScriptedActionClient(), config=config)
         try:
             pid = runtime.process.spawn(image=config.runtime.default_image_id, goal='two-step process')
-            results = asyncio.run(runtime.arun_until_idle())
+            # Check quantum admission independently of the wall-clock drain policy.
+            results = asyncio.run(runtime.arun_until_idle(cancel_inflight_on_budget_exhaustion=False))
             assert len(results) == 1
             assert results[0]['action']['action'] == 'discover_skills'
             assert runtime.process.get(pid).status == ProcessStatus.RUNNABLE
@@ -1585,11 +1604,11 @@ class TestConfigDefaults:
             runtime.close()
 
     def test_runtime_respects_explicit_quanta_budget(self) -> None:
-        config = AgentLibOSConfig(runtime=RuntimeDefaults(run_until_idle_max_quanta=1))
+        config = AgentLibOSConfig(runtime=RuntimeDefaults(run_until_idle_max_quanta=2))
         runtime = Runtime(SQLiteStore(':memory:'), llm_client=ScriptedActionClient(), config=config)
         try:
             pid = runtime.process.spawn(image=config.runtime.default_image_id, goal='two-step process')
-            results = asyncio.run(runtime.arun_until_idle(max_quanta=1))
+            results = asyncio.run(runtime.arun_until_idle(max_quanta=1, cancel_inflight_on_budget_exhaustion=False))
             assert len(results) == 1
             assert results[0]['action']['action'] == 'discover_skills'
             assert runtime.process.get(pid).status == ProcessStatus.RUNNABLE

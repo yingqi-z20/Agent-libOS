@@ -1592,7 +1592,7 @@ def _compact_materialized_context_text(
     """Compact only libOS-owned Object envelopes, never nested user payloads."""
 
     rendered: list[str] = []
-    for line in text.splitlines():
+    for line in text.split("\n"):
         candidate = line.strip()
         if not candidate.startswith("{"):
             rendered.append(line)
@@ -1623,7 +1623,7 @@ def _strip_persisted_model_projections(text: str) -> str:
     """Keep the v1 durable envelope while hiding the new Host-private replay view."""
 
     rendered: list[str] = []
-    for line in text.splitlines():
+    for line in text.split("\n"):
         candidate = line.strip()
         if not candidate.startswith("{"):
             rendered.append(line)
@@ -1842,6 +1842,7 @@ def _process_exit_model_projection(value: Any) -> Any:
                 "review_token",
                 "requirements",
                 "available_evidence_tools",
+                "command_verification",
                 "missing_work_hints",
                 "unread_human_message_count",
                 "required_evidence_shape",

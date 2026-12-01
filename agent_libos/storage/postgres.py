@@ -241,6 +241,27 @@ class PostgresStore(SQLRuntimeStore):
     KEYSET_TEXT_COLLATION = "C"
     REQUIRE_V4_INDEX_OPERABILITY = True
 
+    def terminal_history_identity(self) -> str:
+        """Identify the connected cluster, database and schema independently of libpq credentials."""
+        from psycopg.errors import InsufficientPrivilege
+
+        try:
+            with self.transaction() as cur:
+                row = cur.execute(
+                    "SELECT ctl.system_identifier, db.oid AS database_oid, ns.oid AS schema_oid "
+                    "FROM pg_catalog.pg_control_system() AS ctl, pg_catalog.pg_database AS db, "
+                    "pg_catalog.pg_namespace AS ns WHERE db.datname = pg_catalog.current_database() "
+                    "AND ns.nspname = pg_catalog.current_schema()"
+                ).fetchone()
+        except InsufficientPrivilege as exc:
+            raise ValidationError(
+                "Cannot verify PostgreSQL terminal history identity. The connected role needs access to "
+                "pg_catalog.pg_control_system() and the database and schema catalogs."
+            ) from exc
+        if not row:
+            raise ValidationError("Cannot identify the open PostgreSQL database and schema for terminal history")
+        return ":".join(str(int(row[field])) for field in ("system_identifier", "database_oid", "schema_oid"))
+
     def __init__(
         self,
         dsn: str,

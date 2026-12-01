@@ -239,6 +239,7 @@ authentication; neither it nor the registry facade belongs in a model tool.
 | LLM | `llm:<profile-id>` | profile/model/endpoint/API-mode plus effective store, prompt-cache retention/mode/TTL, Responses-continuation, and `fallback_json_actions` policy identity hash; changing any bound effective policy invalidates a trust rule tied to the old identity hash |
 | Human | `human:<recipient>:<channel>` | exact recipient and channel |
 | Human GUI projection | `human:<recipient>:gui` | complete gate-independent serialized public view (including status and decision) plus GUI presentation operation; trust aliases the configured Human terminal identity |
+| Human TUI projection | `human:<recipient>:tui` | TUI request cards bind the exact public view and revision to their own presentation operation. Workbench file and patch displays bind the actual bytes. Both resolve trust against the configured terminal identity. |
 | JSON-RPC | `jsonrpc:<endpoint-id>:<method-id>` | endpoint plus method manifest hash |
 | MCP | `mcp:<server-id>:<tool-id>` | server, transport, and tool manifest hash; stdio also binds the resolved executable path/content |
 | MCP protocol discovery | `mcp:<server-id>:discover` | Manifest v2 server, configured protocol mode, and transport hash; stdio also binds the resolved executable path/content |
@@ -514,6 +515,13 @@ cannot inherit the receipt. Presentation evidence remains
 available in the full ledgers while bounded GUI causal windows exclude those
 internally generated rows so polling cannot displace unrelated recent events or
 audits.
+
+The terminal workbench uses its own presentation receipts and exact release
+bindings. It can display a `human_output` after its delivery commits. A
+decision on a terminal card must match the revision the operator reviewed.
+When a session continues with another model profile, the workbench carries
+the frozen reply's labels and its Human request ID into the next turn. The new
+profile's Sink and the receiving process's authority govern model delivery.
 
 The protected-operation lifecycle restores an unconsumed ordinary/release use
 when protected preparation aborts before its durable dispatch boundary. Once

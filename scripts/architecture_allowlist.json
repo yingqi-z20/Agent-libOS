@@ -14,7 +14,6 @@
     "agent_libos/runtime/explain_manager.py::ExplainManager._deterministic_summary": 25,
     "agent_libos/runtime/image_registry.py::ImageRegistryPrimitive._image_package_from_files": 26,
     "agent_libos/runtime/resource_manager.py::ResourceManager.remaining_budgets": 25,
-    "agent_libos/runtime/scheduler.py::AsyncProcessScheduler._run_until_idle_locked": 23,
     "agent_libos/sdk/protected_operations.py::ProtectedOperation._preflight_data_flow": 29,
     "agent_libos/substrate/git.py::LocalGitProvider._attribute_treeish_targets": 23,
     "agent_libos/substrate/git.py::LocalGitProvider._ensure_managed_worktree_excluded": 24,
@@ -28,7 +27,7 @@
     "agent_libos/utils/serde.py::to_jsonable": 22
   },
   "function_line_budgets": {
-    "agent_libos/config/defaults.py::_validate_config": 317,
+    "agent_libos/config/defaults.py::_validate_config": 291,
     "agent_libos/primitives/filesystem.py::FilesystemAdapter._delete_directory_serialized": 243,
     "agent_libos/primitives/mcp.py::McpPrimitive._call_tool": 325,
     "agent_libos/primitives/shell.py::ShellAdapter.run": 257,

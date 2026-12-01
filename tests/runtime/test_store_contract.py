@@ -133,6 +133,33 @@ PERSISTENT_STORE_BACKENDS = [
 
 
 @pytest.mark.parametrize("kind", STORE_BACKENDS)
+def test_turn_evidence_time_bounds_precede_page_limits(kind: str, tmp_path: Path) -> None:
+    with _runtime_for_backend(kind, tmp_path) as runtime:
+        pid = runtime.process.spawn(goal="Review a completed turn")
+        operations = []
+        for _ in range(3):
+            with runtime.operations.scope(kind="runtime", name="test.turn", actor=pid, pid=pid) as operation:
+                operations.append(operation)
+                runtime.human.requests.insert(HumanRequest(
+                    request_id=f"request-{operation.operation_id}", pid=pid, human="owner",
+                    payload={"type": "question"}, status=HumanRequestStatus.PENDING,
+                    decision=None, blocking=False, created_at=operation.started_at, updated_at=operation.started_at,
+                ))
+
+        first, boundary, later = operations
+        evidence = runtime.uow.evidence
+        assert evidence.list_operations(pid=pid, name="test.turn", limit=1)[0].operation_id == later.operation_id
+        page = evidence.list_operations(pid=pid, name="test.turn", started_through=boundary.started_at, limit=1)
+        assert [op.operation_id for op in page] == [boundary.operation_id]
+        older = evidence.list_operations(
+            pid=pid, name="test.turn", started_through=boundary.started_at, cursor=boundary.operation_id, limit=1,
+        )
+        assert [op.operation_id for op in older] == [first.operation_id]
+        requests = runtime.human.requests.list(pid=pid, created_through=boundary.started_at, newest=True, limit=1)
+        assert [request.request_id for request in requests] == [f"request-{boundary.operation_id}"]
+
+
+@pytest.mark.parametrize("kind", STORE_BACKENDS)
 def test_runtime_store_assembly_readiness_probe_is_nonblocking(
     kind: str,
     tmp_path: Path,
@@ -5720,9 +5747,8 @@ def test_exec_snapshot_rows_and_payload_share_one_store_snapshot(
             pid,
             process_namespace=runtime.memory.process_namespace(pid),
         )
-        writer.join(timeout=5)
-
-        assert not writer.is_alive()
+        # The pytest deadline bounds the durable write after the snapshot releases its transaction.
+        writer.join()
         assert writer_errors == []
         object_row = next(row for row in rows.objects if row["oid"] == handle.oid)
         assert object_row["version"] == 1

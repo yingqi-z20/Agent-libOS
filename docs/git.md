@@ -5,9 +5,9 @@ Host system Git. The boundary is deliberately typed: model tools select a
 documented operation and structured parameters, never an arbitrary Git argv,
 URL, credential, refspec, hook, or configuration value.
 
-This release covers the Python Runtime and model tool surfaces only. It does
-not add Git commands to the CLI, GUI, or HTTP API, and it does not integrate
-with GitHub, GitLab, or another hosting service.
+The Python Runtime and model tools expose typed Git operations. The terminal
+workbench uses the same boundaries for the workspace and turn reviews in
+`/diff`.
 
 ## Repository scope and availability
 
@@ -88,6 +88,12 @@ argv, submodule update, LFS, signing, bisect, GC/maintenance, plumbing, custom
 upload/receive pack, or model-selected credentials.
 
 ## Results, paths, state, and bounds
+
+The terminal workbench compares dirty files at turn boundaries. It reads
+original versions of previously clean files in batches from the captured
+commits, subject to the snapshot byte limit. The Git primitive checks
+repository read authority and carries the commits' data-flow labels into
+the historical diff.
 
 Public dataclasses include `GitRepositoryInfo`, `GitStateToken`, `GitPath`,
 `GitStatusEntry`, `GitStatusResult`, `GitDiffResult`, `GitRef`, `GitCommit`,

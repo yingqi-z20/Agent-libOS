@@ -29,6 +29,7 @@ from agent_libos.models.exceptions import (
     CapabilityDenied,
     NotFound,
     ProcessError,
+    ProcessRevisionConflict,
     ProcessTerminalCleanupRequired,
     ProcessWaitRequired,
     RuntimePublicationPending,
@@ -293,6 +294,7 @@ class ProcessManager:
         _task_run_epoch: int | None = None,
         _task_run_role: str | None = "root",
         _task_run_commit: Callable[[str, str, str, str], None] | None = None,
+        _publish_paused: bool = False,
     ) -> str:
         if (_claim_owner_id is None) != (_execution_token_out is None):
             raise ValidationError(
@@ -382,12 +384,7 @@ class ProcessManager:
             self._publication_phase(publication_id, "image_configured")
             with self.store.transaction():
                 process = self._get(pid)
-                process = self.transitions.transition(
-                    pid,
-                    ProcessStatus.RUNNABLE,
-                    expected_revision=process.revision,
-                    expected_status=ProcessStatus.CREATED,
-                )
+                process = self._publish_root_state(process, paused=_publish_paused)
                 execution_token: ProcessExecutionToken | None = None
                 event = self.events.emit(
                     EventType.PROCESS_CREATED,
@@ -460,6 +457,14 @@ class ProcessManager:
             return self._finish_failed_launch(publication_id, pid, exc)
         finally:
             control_scope.close()
+
+    def _publish_root_state(self, process: AgentProcess, *, paused: bool) -> AgentProcess:
+        """Publish a Host-staged root with its pause already durable."""
+        return self.transitions.transition(
+            process.pid, ProcessStatus.PAUSED if paused else ProcessStatus.RUNNABLE,
+            expected_revision=process.revision, expected_status=ProcessStatus.CREATED,
+            wait_state=PausedProcessWait() if paused else None,
+        )
 
     def spawn_claimed(
         self,
@@ -1204,20 +1209,20 @@ class ProcessManager:
         self._require_signal_applicable(child_proc, sig)
         payload: dict[str, Any] = {}
         reason_handle: ObjectHandle | None = None
-        takeover_scope = self._signal_takeover_scope(
-            child_proc,
-            sig,
-            reason_text=reason,
-            reason_action="process.signal_child.reason" if reason is not None else None,
-            require_host_resume=False,
-        )
         # The labeled reason carrier is part of the signal transition, not a
         # preparatory side effect.  Keep its Object payload, capability, child
         # MemoryView root, process state, event, and audit in one rollback scope.
         with self.memory.ownership_locked(), self.store.transaction(
             include_object_payloads=True
         ):
-            with takeover_scope, trusted_process_control_mutation(
+            child_proc = self._refresh_signal_target(child_proc)
+            with self._signal_takeover_scope(
+                child_proc,
+                sig,
+                reason_text=reason,
+                reason_action="process.signal_child.reason" if reason is not None else None,
+                require_host_resume=False,
+            ), trusted_process_control_mutation(
                 child,
                 allowed_statuses={child_proc.status},
                 reason="process.signal_child changes an authorized child",
@@ -1388,6 +1393,7 @@ class ProcessManager:
         payload: dict[str, Any] | None = None,
         *,
         _require_host_resume: bool = False,
+        _expected_state_generation: int | None = None,
     ) -> None:
         proc = self._get(target)
         sig = ProcessSignal(signal)
@@ -1409,17 +1415,17 @@ class ProcessManager:
         self._require_signal_applicable(proc, sig)
         reason_handle: ObjectHandle | None = None
         reason_text = str(reason) if reason is not None else None
-        takeover_scope = self._signal_takeover_scope(
-            proc,
-            sig,
-            reason_text=reason_text,
-            reason_action="process.signal.reason" if reason is not None else None,
-            require_host_resume=_require_host_resume,
-        )
         with self.memory.ownership_locked(), self.store.transaction(
             include_object_payloads=True
         ):
-            with takeover_scope, trusted_process_control_mutation(
+            proc = self._refresh_signal_target(proc)
+            with self._signal_takeover_scope(
+                proc,
+                sig,
+                reason_text=reason_text,
+                reason_action="process.signal.reason" if reason is not None else None,
+                require_host_resume=_require_host_resume,
+            ), trusted_process_control_mutation(
                 target,
                 allowed_statuses={proc.status},
                 reason="process.signal applies trusted Host control",
@@ -1442,6 +1448,7 @@ class ProcessManager:
                     payload=selected_payload,
                     allow_host_resume=True,
                     require_host_resume=_require_host_resume,
+                    expected_state_generation=_expected_state_generation,
                 )
             self._record_signal_transition(
                 updated,
@@ -1452,6 +1459,20 @@ class ProcessManager:
             )
         if updated.status in self.TERMINAL_STATUSES:
             self._complete_terminal_signal(updated, actor="runtime", signal=sig)
+
+    def _refresh_signal_target(self, observed: AgentProcess) -> AgentProcess:
+        # Accounting can advance the revision before the signal transaction.
+        # Bind the takeover to its current revision only for the same execution.
+        current = self._get(observed.pid)
+        if (
+            current.state_generation != observed.state_generation
+            or current.execution_generation != observed.execution_generation
+            or current.execution_owner_id != observed.execution_owner_id
+            or current.execution_lease_id != observed.execution_lease_id
+            or current.parent_pid != observed.parent_pid
+        ):
+            raise ProcessRevisionConflict(f"process changed before the signal was applied: {observed.pid}")
+        return current
 
     @staticmethod
     def _signal_takeover_scope(
@@ -1581,6 +1602,7 @@ class ProcessManager:
         *,
         allow_host_resume: bool,
         require_host_resume: bool = False,
+        expected_state_generation: int | None = None,
     ) -> AgentProcess:
         # Persist the process state, reservation release, parent wakeup, event,
         # and audit as one lifecycle transition.  Object/Host cleanup and
@@ -1588,6 +1610,8 @@ class ProcessManager:
         # cannot be rolled back with the SQL transaction.
         with self.store.transaction():
             proc = self._get(proc.pid)
+            if expected_state_generation is not None and proc.state_generation != expected_state_generation:
+                raise ProcessError("Process state changed before the signal was applied")
             self._require_signal_applicable(proc, sig)
             host_resume_required = isinstance(proc.wait_state, HostResumeProcessWait)
             if sig == ProcessSignal.RESUME and host_resume_required and not allow_host_resume:
@@ -2013,16 +2037,19 @@ class ProcessManager:
     def pause(self, pid: str, reason: str) -> None:
         self.signal(pid, ProcessSignal.PAUSE, {"reason": reason})
 
-    def pause_for_host_resume(self, pid: str, reason: str) -> None:
+    def pause_for_host_resume(self, pid: str, reason: str, *, correlation_id: str | None = None) -> None:
+        payload = {"reason": reason}
+        if correlation_id is not None:
+            payload["correlation_id"] = correlation_id
         self.signal(
             pid,
             ProcessSignal.PAUSE,
-            {"reason": reason},
+            payload,
             _require_host_resume=True,
         )
 
-    def resume(self, pid: str) -> None:
-        self.signal(pid, ProcessSignal.RESUME, {})
+    def resume(self, pid: str, *, expected_state_generation: int | None = None) -> None:
+        self.signal(pid, ProcessSignal.RESUME, {}, _expected_state_generation=expected_state_generation)
 
     def cancel(self, pid: str, reason: str) -> None:
         self.signal(pid, ProcessSignal.CANCEL, {"reason": reason})

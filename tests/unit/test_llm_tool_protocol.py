@@ -6,9 +6,11 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from agent_libos.llm.actions import LLMActionService, split_action
 from agent_libos.llm.tool_protocol import tool_call_to_action
+from agent_libos.models import ObjectType
 from agent_libos.tools.base import ToolContext
 from agent_libos.tools.builtin.git import (
     GitBranchTool,
@@ -211,6 +213,32 @@ class TestToolProtocol:
         assert created.payload == '{"entries": []}'
         assert appended.entry == '{"status": "verified"}'
         assert scalar.payload == "plain text"
+
+    @pytest.mark.parametrize(
+        ("tool", "field", "required"),
+        [
+            (CreateMemoryObjectTool(), "type", {"payload": {}}),
+            (CreateObjectFromFileTool(), "object_type", {"path": "notes.txt", "name": "notes"}),
+        ],
+    )
+    def test_object_type_wire_schema_matches_strict_tool_validation(
+        self, tool: Any, field: str, required: dict[str, Any],
+    ) -> None:
+        schema = tool.to_openai_chat_tool()["function"]["parameters"]
+        validator = Draft202012Validator(schema)
+        wire_args = tool.parse_args({**required, field: "evidence"}).model_dump(mode="json")
+        for kind in ObjectType:
+            args = {**wire_args, field: kind.value}
+            validator.validate(args)
+            assert getattr(tool.parse_args(args), field) is kind
+
+        invalid = {**wire_args, field: "evidence_ledger"}
+        assert not validator.is_valid(invalid)
+        result = tool.invoke(invalid, ToolContext(trace_id="trace", call_id="call", pid="test"))
+        assert result.error is not None and result.error.code.value == "validation_error"
+        assert result.error.details["errors"] == [
+            {"loc": [field], "type": "enum", "msg": "Use one of the values declared by the tool schema."}
+        ]
 
     def test_object_memory_normalizes_empty_optional_namespaces(self) -> None:
         assert CreateMemoryObjectArgs(

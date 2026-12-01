@@ -9,6 +9,7 @@ import re
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, ClassVar, Generic, TypeVar
@@ -1448,7 +1449,14 @@ class SyncAgentTool(BaseAgentTool[InputT], ABC):
         # primitives.
         def run_with_flow() -> tuple[bool, Any, Any]:
             try:
-                return True, self.run(args, ctx), manager.current_context()
+                guidance = getattr(runtime, "coding_guidance", None)
+                scope = (
+                    guidance.around_tool(ctx.pid, self.name, args.path)
+                    if guidance and hasattr(args, "path") else nullcontext()
+                )
+                with scope:
+                    result = self.run(args, ctx)
+                return True, result, manager.current_context()
             except BaseException as exc:
                 # Exceptions are part of the tool output surface too. Capture
                 # the worker's post-call ContextVar before it is discarded so

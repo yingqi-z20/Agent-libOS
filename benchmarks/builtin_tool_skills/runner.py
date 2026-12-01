@@ -164,6 +164,12 @@ REAL_LLM_ROUTING_CATALOG: tuple[SkillRoutingCase, ...] = (
         ("agent-libos-child-processes",),
     ),
     SkillRoutingCase(
+        "coding_workspace",
+        "locate source code by filename glob or grep and precisely edit a unique text fragment",
+        "agent-libos-coding-workspace",
+        ("agent-libos-workspace-editing",),
+    ),
+    SkillRoutingCase(
         "workspace_navigation",
         "inspect the working directory and read a bounded workspace text file",
         "agent-libos-workspace-navigation",

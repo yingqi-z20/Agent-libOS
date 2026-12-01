@@ -33,6 +33,12 @@ longer defines.
 
 ## Current Invariant Groups
 
+- `workspace-search-patterns-respect-host-limits`: Workspace regex compilation has a size bound. Ignore-rule compilation and matching enforce the page limits before further files are visited.
+- `coding-guidance-respects-data-flow-and-view`: Automatic guidance requires process and model clearance, refreshes at the next human turn, and follows the active memory view after exec or checkpoint restore. A batch ends when a read discovers new scoped guidance.
+- `optional-coding-observations-preserve-finite-grants`: Automatic guidance, CLI snapshots and compound searches leave finite grants available for explicit single operations. Searches mark paths that require interactive approval as incomplete.
+- `interactive-model-change-rechecks-egress`: A parked PID keeps the labels of its historical context. Switching profiles checks the new model Sink before provider dispatch.
+- `interactive-coding-handoff`: A delivered Human reply and a matching unread-message wait seal each coding turn. Message IDs keep retries in their original turn, and the PID retains its cumulative resource budget. A restart releases the new PID for scheduling after the previous process tree finishes cleanup.
+- `interactive-model-retry-matches-pause`: A user-requested model retry is bound to the current Host pause, the provider failure's correlation ID and the process state generation.
 - `declared-tool-contracts-preserve-canonical-semantics`: shared field/result
   declarations agree with native/transport schemas, canonical parser cases,
   generated Skill guidance, and result replay. Independent coverage fixtures and
@@ -1564,7 +1570,7 @@ longer defines.
 - Per-change Python CI exercises 3.11 and 3.14 on Ubuntu and the complete
   deterministic `all` lane on native Windows Python 3.11 with Deno and the
   optional PTY dependency installed. A separate configured Python 3.11 matrix
-  runs the required host-filesystem-identity nodes on Ubuntu, macOS 14, and
+  runs the required host-filesystem-identity nodes on Ubuntu, macOS 15, and
   Windows with `--fail-on-skip`. Python 3.12/3.13 are inside the declared package range but
   are not separate root-runtime jobs, and broader macOS runtime behavior remains
   environment-gated. Windows CI does not create guarantees the implementation

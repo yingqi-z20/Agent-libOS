@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import hashlib
 from typing import Any, Mapping, Sequence
 
+from agent_libos.llm.interactive import CODING_COMPLETION_CONTRACT, LEGACY_INTERACTIVE_SUFFIX
 from agent_libos.llm.response_items import validate_response_items
 from agent_libos.models.data_flow import DataFlowContext, DataSourceRef
 from agent_libos.models.exceptions import ValidationError
@@ -21,6 +22,34 @@ from agent_libos.utils.ids import estimate_tokens, new_id, utc_now
 
 class ReplayStateError(ValidationError):
     """A private continuation cannot be replayed without changing its meaning."""
+
+
+def _check_instruction_prefix(
+    stored: list[dict[str, Any]],
+    requested: list[dict[str, Any]],
+    current_items: list[dict[str, Any]],
+    allow_legacy_coding_prefix: bool,
+    groups: list[dict[str, Any]],
+) -> None:
+    if stored == requested:
+        return
+    system = requested[0] if len(requested) == 1 else {}
+    content = system.get("content")
+    suffix = "\n\n" + CODING_COMPLETION_CONTRACT
+    if (
+        allow_legacy_coding_prefix and system.get("role") == "system"
+        and isinstance(content, str) and content.endswith(suffix)
+    ):
+        original = content.removesuffix(suffix)
+        for old_suffix in ("", LEGACY_INTERACTIVE_SUFFIX):
+            if stored == [{"role": "system", "content": original + old_suffix}]:
+                # Keep historical provider input byte-for-byte. Supply the new
+                # system rule alongside the Host mode in this turn's snapshot.
+                contract = {"role": "system", "content": CODING_COMPLETION_CONTRACT}
+                if not any(contract in group["input_items"] for group in groups):
+                    current_items.insert(0, contract)
+                return
+    raise ReplayStateError("Responses replay instruction prefix changed")
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,7 +348,12 @@ class LLMReplayService:
             raise ReplayStateError("Responses replay frozen request wire input changed")
         return ReplayRequest(pid=pid, run_id=run_id, provider_fingerprint=provider_fingerprint, model=model, context_generation=context_generation, expected_head=expected, response_items=items, payload=request["payload"], input_items=request["input_items"], flow_context=flow, estimated_input_tokens=request["estimated_input_tokens"])
 
-    def prepare(self, *, pid: str, provider_fingerprint: str, model: str, context_generation: str, messages: Sequence[Mapping[str, Any]], flow_context: DataFlowContext, run_id: str | None = None, tools: Sequence[Mapping[str, Any]] = (), provider: str | None = None) -> ReplayRequest:
+    def prepare(
+        self, *, pid: str, provider_fingerprint: str, model: str, context_generation: str,
+        messages: Sequence[Mapping[str, Any]], flow_context: DataFlowContext,
+        run_id: str | None = None, tools: Sequence[Mapping[str, Any]] = (),
+        provider: str | None = None, allow_legacy_coding_prefix: bool = False,
+    ) -> ReplayRequest:
         # Validate the Host-supplied selection even before any history exists.
         validate_response_items([], provider=provider)
         current_items = messages_to_response_items(messages)
@@ -338,8 +372,7 @@ class LLMReplayService:
                 raise ReplayStateError("Responses replay provider, owner, or context scope changed")
             if self._payload_provider(payload) != provider:
                 raise ReplayStateError("Responses replay hosted tool provider changed")
-            if payload["prefix"] != prefix:
-                raise ReplayStateError("Responses replay instruction prefix changed")
+            _check_instruction_prefix(payload["prefix"], prefix, current_items, allow_legacy_coding_prefix, payload["groups"])
             if payload["groups"] and (self._pending_calls(payload["groups"][-1]) or not payload["groups"][-1]["validated"]):
                 raise ReplayStateError("Responses replay is waiting for durable tool outputs")
             flow_context = DataFlowContext.aggregate([DataFlowContext.from_dict(payload["flow_context"]), flow_context])

@@ -13,6 +13,20 @@ release. Do not treat an entry in this section as shipped behavior.
   pairs while rejecting ordinary network access. Split Ubuntu runtime CI into
   four complete, disjoint shards per Python version to stay within the existing
   480-second process deadline.
+- Launch new coding sessions with `coding-agent:v1`. Existing stores retain
+  their registered `coding-agent:v0` definition so active processes and queued
+  TaskRuns keep their original prompt, tools, and replay bindings.
+- Recover interrupted terminal displays without changing Human delivery state.
+  Preserve parked sessions on rejected input and isolate scheduling to the
+  selected coding task and its descendants.
+- Bind workbench submissions and approvals to their original sessions, keep
+  turns paused through admission, and preserve verified PostgreSQL session
+  history across connection-string changes.
+- Bound workspace search and Git ignore matching, refresh project guidance on
+  each human turn, and preserve read budgets for explicit file references.
+- Include delegated edits and command receipts in CLI turn reviews. Distinguish
+  Host snapshot costs and flag earlier tests when a later shell command could
+  have changed the workspace. Preserve legacy replay and coding-image bindings.
 
 ## 1.6.0
 

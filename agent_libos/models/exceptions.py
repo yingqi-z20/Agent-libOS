@@ -38,6 +38,10 @@ class CapabilityDenied(LibOSError):
     pass
 
 
+class FilesystemPathRejected(CapabilityDenied):
+    """A provider inspected path metadata and rejected the path before content access."""
+
+
 class SemanticAuthorityTripDeferred(CapabilityDenied):
     """Payload-free safety trip that must be persisted after UoW rollback.
 
@@ -204,6 +208,10 @@ class ResourceLimitExceeded(ProcessError):
 
 class ValidationError(LibOSError):
     pass
+
+
+class FileReadLimitExceeded(ValidationError):
+    """A complete file snapshot cannot fit within the requested byte limit."""
 
 
 class TaskRunCompletionContractError(ValidationError):

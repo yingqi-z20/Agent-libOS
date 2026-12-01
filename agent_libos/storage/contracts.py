@@ -774,7 +774,9 @@ class TaskRunBackendProtocol(Protocol):
 
     def get_task_run_payload(self, payload_id: str) -> TaskRunPayload | None: ...
 
-    def list_task_run_payloads(self, run_id: str) -> list[TaskRunPayload]: ...
+    def list_task_run_payloads(
+        self, run_id: str, *, role: str | None = None, label: str | None = None,
+    ) -> list[TaskRunPayload]: ...
 
     def purge_task_run_payloads(self, run_id: str, *, purged_at: str) -> int: ...
 
@@ -846,6 +848,10 @@ class TaskRunBackendProtocol(Protocol):
         run_id: str,
         item_id: str,
     ) -> TaskRunLedgerItem | None: ...
+
+    def list_task_run_replay_sources(
+        self, run_id: str, pid: str, call_id: str, *, before_seq: int | None, limit: int,
+    ) -> list[TaskRunLedgerItem]: ...
 
     def list_task_run_ledger(
         self,
@@ -1166,9 +1172,11 @@ class OperationRepositoryProtocol(Protocol):
         self,
         *,
         pid: str | None = None,
+        name: str | None = None,
         root_operation_id: str | None = None,
         roots_only: bool = False,
         state: str | None = None,
+        started_through: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
     ) -> list[OperationRecord]: ...
@@ -2293,6 +2301,7 @@ class SnapshotCheckpointBackendProtocol(
         *,
         human: str | None = None,
         status: HumanRequestStatus | str | None = None,
+        created_through: str | None = None,
         limit: int | None = None,
         newest: bool = False,
     ) -> list[HumanRequest]: ...
@@ -2474,9 +2483,11 @@ class OperationEvidenceBackendProtocol(TransactionBackendProtocol, Protocol):
         self,
         *,
         pid: str | None = None,
+        name: str | None = None,
         root_operation_id: str | None = None,
         roots_only: bool = False,
         state: str | None = None,
+        started_through: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
     ) -> list[OperationRecord]: ...

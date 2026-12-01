@@ -503,7 +503,9 @@ class RuntimeModuleRegistry:
                     target=result.image.image_id,
                     undo=lambda image=result.image: self._unregister_image(image, actor=ctx.actor),
                 )
-            elif result.disposition == "rehydrated":
+            elif result.disposition in {"rehydrated", "replaced"}:
+                # The outer database transaction also restores the predecessor of
+                # a packaged coding-image upgrade if module publication fails.
                 journal.record(
                     kind="image_cache",
                     target=result.image.image_id,

@@ -5,7 +5,8 @@ import json
 import math
 from typing import Annotated, Any
 
-from pydantic import BaseModel, Field, WithJsonSchema, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, WithJsonSchema, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 from agent_libos.config import DEFAULT_CONFIG
 from agent_libos.tools.contracts import CURRENT_NAMESPACE, DIRECT_JSON, PATH_PARENT_NAMESPACE
@@ -49,6 +50,18 @@ _DIRECT_JSON_SCHEMA = {
 DirectJsonValue = Annotated[Any, WithJsonSchema(_DIRECT_JSON_SCHEMA)]
 
 
+def _parse_object_type(value: Any) -> ObjectType:
+    # The tool broker validates decoded JSON in strict Python mode, where an
+    # enum field would otherwise reject even a valid string from the wire.
+    try:
+        return ObjectType(value)
+    except ValueError as exc:
+        raise PydanticCustomError("enum", "Use a declared Object Memory type.") from exc
+
+
+MemoryObjectTypeArg = Annotated[ObjectType, BeforeValidator(_parse_object_type)]
+
+
 def _empty_optional_text_is_none(value: Any) -> Any:
     if isinstance(value, str) and not value.strip():
         return None
@@ -58,7 +71,9 @@ def _empty_optional_text_is_none(value: Any) -> Any:
 class CreateMemoryObjectArgs(BaseModel):
     name: str | None = Field(default=None, description="Optional namespace-local object name.")
     namespace: str | None = CURRENT_NAMESPACE.field()
-    type: str = Field(description="Agent libOS object type, for example summary, plan, observation, or artifact.")
+    type: MemoryObjectTypeArg = Field(
+        description="Object Memory category. Use evidence for collected sources and name for a task-specific label."
+    )
     payload: DirectJsonValue = DIRECT_JSON.field()
     metadata: dict[str, Any] = Field(default_factory=dict)
     parent_oids: list[str] = Field(
@@ -335,7 +350,7 @@ class CreateMemoryObjectTool(SyncAgentTool[CreateMemoryObjectArgs]):
         ):
             handle = runtime.memory.create_object(
                 pid=ctx.pid,
-                object_type=ObjectType(args.type),
+                object_type=args.type,
                 payload=args.payload,
                 metadata=metadata,
                 provenance=Provenance(
@@ -365,7 +380,7 @@ class CreateMemoryObjectTool(SyncAgentTool[CreateMemoryObjectArgs]):
                 oid=handle.oid,
                 namespace=obj.namespace,
                 name=obj.name,
-                type=args.type,
+                type=obj.type.value,
             )
 
 

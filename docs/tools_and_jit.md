@@ -15,6 +15,7 @@ but it does not grant permissions or approve execution.
 ## In this guide
 
 - [Built-in tools](#built-in-tools)
+- [Coding workspace](#coding-workspace)
 - [On-demand Tool Skills](#on-demand-tool-skills)
 - [Context compaction](#context-compaction)
 - [Workflow entry point](#workflow-entry-point)
@@ -122,6 +123,71 @@ regeneration, and extension instructions. Existing compatibility validators
 remain unchanged; declaring a canonical value does not introduce an alias or a
 new coercion. Prompt-cache v2 remains a Host opt-in with its own release gate.
 
+## Coding workspace
+
+`coding-agent:v1` can discover and activate `agent-libos-coding-workspace` in a
+CLI process or a terminal session. The tools operate on Git and ordinary
+directories through the Runtime filesystem provider. They run in Python and
+require neither ripgrep nor Deno.
+
+| Tool | Input and result |
+| --- | --- |
+| `glob_files` | Supply `pattern` such as `**/*.py` and an optional directory `path`. Project and subdirectory `.gitignore` rules apply. |
+| `grep_files` | Supply a literal `pattern`, or set `literal=false` for the size-limited Rust regular expression engine. It supports grouping, alternation and repetition. Look-around and backreferences are unsupported. Narrow the scan with `path` and `include`. Matches carry a path, a one-based line number, and a bounded preview. |
+| `read_file_lines` | Supply `path`, `start_line`, and `count`. The result includes original line endings, per-line truncation markers, `next_line`, and the entire file's SHA-256. The Host's hard read limit applies. |
+| `edit_text_file` | Supply `path`, `expected_content_sha256`, a unique `old_text`, and its exact `new_text`. The conditional write returns a fresh digest and a bounded local diff. Re-read on a stale digest, ambiguous match, or concurrent save. |
+
+Returned file paths are relative to the process working directory and can be
+passed directly to a line read. Search returns `matches`, `cursor`,
+`incomplete`, and `reasons`. Continue with
+the same query and the returned cursor. Each page checks current permissions
+and has its own scan budget. Searches use reusable read permissions. An
+explicit single-file read can request approval where a search reports partial
+coverage. Empty matches with `incomplete=false` establish that the search
+finished. An explicitly ignored root, unavailable rules, binary files, and
+scan limits appear in the reasons for a partial result.
+
+A cursor belongs to the same process, working directory and query. Resuming
+rechecks directory access and inherited ignore rules against the current
+workspace. When a page ends with `incomplete=true` and no cursor, inspect its
+reasons. Narrowing the directory can help when even the first eligible entry
+exceeds a time or scan budget. A directory provider that supplies only an
+initial bounded listing can leave the rest of a wide directory unsearchable.
+
+A subtree search can use its directory grant even when an ancestor's
+`.gitignore` is outside the grant. Results then report partial coverage.
+A symbolic link named `.gitignore` supplies no rules. The Host bounds
+rule length with `tools.coding_ignore_rule_max_chars` and bounds compiled
+rules per page with `tools.coding_ignore_max_chars` and `tools.coding_ignore_max_rules`.
+
+Directory listings and complete source reads use the remaining external read
+budget. Grep, line reads, and edit hunks count LF-delimited lines and preserve
+CRLF in source edits. Line reads defer a preview to the next page when only
+the current page lacks room. To create a file, use `write_text_file` with
+`expected_content_sha256="missing"`. Deletions retain their separate approval.
+
+The process reads the root `AGENTS.md` with reusable read authority and
+within its remaining read budget. Each new human turn rechecks previously
+visited guidance paths. Targeted reads complete before checking ancestor
+directories. When an authorized text write, Object export, or directory creation
+discovers new scoped guidance, the process must receive its excerpt in a
+successful model call before retrying. Long excerpts are shortened to fit the
+context budget, including the Object wrapper, and marked as truncated. If even
+a one-character excerpt cannot fit, the write reports `ProjectGuidanceContextTooSmall`
+until the Host provides sufficient context. A read that discovers guidance in
+a multi-action response ends that batch so the next request can include it.
+Automatic guidance requires clearance to reach the selected model without a
+separate release. Each excerpt records its source path and version and carries
+the file's data-flow labels. User requests take priority. Verification uses the specified
+command, the applicable repository guidance, or the nearest project test
+configuration. Commands go through `run_shell_command` and Host shell policy.
+The exit review includes actual command status and its timing relative to the
+last observed edit. A later shell command or a Git worktree mutation with an
+unknown outcome can invalidate a prior check, including when a descendant ran
+the operation. The earlier receipt then reports `workspace_change_unknown`
+and retains its recorded exit status.
+[Full tool schemas](tool_contracts.md)
+
 ## On-Demand Tool Skills
 
 An image with `metadata.tool_projection: skills` starts with a small
@@ -165,10 +231,10 @@ filesystem, shell, Git, remote, checkpoint, human, and other effects still pass
 through normal authority and approval boundaries. Cross-process operations
 still require `process:<pid>` `admin`.
 
-The catalog gives each of the 101 built-in static tools one intent-focused owner
-across 26 Skills, with at most nine tools per Skill. The owner is available
+The catalog gives each of the 105 built-in static tools one intent-focused owner
+across 27 Skills, with at most nine tools per Skill. The owner is available
 through `SkillManager.builtin_skill_for_tool()`. These counts are pinned by the
-release install smoke (`len(catalog.list()) == 26`, `len(owned) == 101`) in
+release install smoke (`len(catalog.list()) == 27`, `len(owned) == 105`) in
 [`test.yml`](../.github/workflows/test.yml); the catalog source is
 [`builtin_catalog.py`](../agent_libos/skills/builtin_catalog.py). This keeps
 automatic routing deterministic and prevents overlapping Skills from making
@@ -183,6 +249,7 @@ unload provenance ambiguous:
 | `agent-libos-runtime-session` | Exit, compact context, read time, or sleep |
 | `agent-libos-workspace-navigation` | Inspect files/directories and manage cwd |
 | `agent-libos-workspace-editing` | Create, write, or delete workspace paths |
+| `agent-libos-coding-workspace` | Find source and tests, read numbered lines, and apply version-checked text edits |
 | `agent-libos-command-execution` | Run policy-governed argv-only commands |
 | `agent-libos-test-log-analysis` | Parse pytest output |
 | `agent-libos-tool-protocol-diagnostics` | Exercise the tool protocol with `echo` |

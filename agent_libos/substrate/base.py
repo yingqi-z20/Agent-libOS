@@ -30,7 +30,7 @@ from agent_libos.models import (
     McpToolSpec,
 )
 from agent_libos.models.external_effect import ExternalEffectClassification
-from agent_libos.models.exceptions import ValidationError
+from agent_libos.models.exceptions import FilesystemPathRejected, ValidationError
 
 _TOOL_DEFAULTS = DEFAULT_CONFIG.tools
 _PROVIDER_DNS_MAX_IN_FLIGHT = 8
@@ -1031,6 +1031,7 @@ class PathState:
     kind: str
     size_bytes: int | None = None
     modified_at: str | None = None
+    owner_executable: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -1142,6 +1143,10 @@ class ProviderEffectNotStarted(RuntimeError):
 
 class FilesystemContentConflict(ValidationError, ProviderEffectNotStarted):
     """A filesystem compare-and-swap precondition failed before mutation."""
+
+
+class FilesystemFileMissing(FileNotFoundError):
+    """Opening a file for reading failed before a content handle was acquired."""
 
 
 class FilesystemProvider(Protocol):
