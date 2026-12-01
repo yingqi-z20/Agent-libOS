@@ -335,18 +335,19 @@ def test_per_project_session_list_loads_on_demand_and_history_pages() -> None:
         bench.session_choices = sessions
         bench.page_history = page
         del bench.state["sessions"]
-        bench.state["has_older"] = True
+        bench.state.update(has_older=True, items=[{"id": "latest", "kind": "user", "text": "Latest prompt"}])
         app = WorkbenchApp(bench, language="en")
         async with app.run_test() as pilot:
-            await pilot.pause()
+            await app.workers.wait_for_complete()
             assert calls == []
-            app.older.press()
-            await pilot.pause()
+            assert not app.older.disabled and app.newer.disabled
+            await press_button_and_wait(pilot, app.older, "mutate")
             assert calls == ["older"]
             assert app.older.disabled and not app.newer.disabled
             assert app.state["items"][0]["id"] == "old"
             await pilot.press("ctrl+o")
-            await pilot.pause()
+            assert isinstance(app.screen, Picker)
+            await app.workers.wait_for_complete()
             assert calls == ["older", "sessions"]
             assert app.screen.matches[0].label == "First"
 
